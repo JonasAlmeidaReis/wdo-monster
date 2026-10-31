@@ -2,10 +2,11 @@ import json
 import subprocess
 import sys
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from PySide6.QtCore import QDateTime, QTimer, QUrl
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QDateTime, QSize, QTimer, QUrl, Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWebSockets import QWebSocket
 from PySide6.QtWidgets import (
@@ -14,17 +15,24 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
     QDateTimeEdit,
+    QDialog,
     QDoubleSpinBox,
-    QFormLayout,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
-    QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSpinBox,
+    QStyle,
+    QStyleOptionButton,
+    QStylePainter,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -33,6 +41,77 @@ from PySide6.QtWidgets import (
 )
 
 from .models import SP
+from .desktop_style import STYLE, PythonHighlighter, set_app_identity, style_title_bar
+
+
+def brl(value):
+    return "R$ " + format(Decimal(str(value)), ",.2f").translate(str.maketrans(",.", ".,")) if value is not None else "—"
+
+
+class NoticeButton(QPushButton):
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setMaximumWidth(620)
+        self.setFixedHeight(40)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Clique para abrir a mensagem completa")
+        self.setAccessibleDescription("Abrir a mensagem completa em uma janela")
+        self.clicked.connect(self.show_details)
+        self.dismiss_timer = QTimer(self)
+        self.dismiss_timer.setSingleShot(True)
+        self.dismiss_timer.setInterval(4000)
+        self.dismiss_timer.timeout.connect(self.hide)
+
+    def sizeHint(self):
+        return QSize(620, 40)
+
+    def minimumSizeHint(self):
+        return QSize(0, 40)
+
+    def paintEvent(self, event):
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        contents = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, self)
+        option.text = self.fontMetrics().elidedText(
+            " ".join(self.text().split()), Qt.TextElideMode.ElideRight, contents.width()
+        ).replace("&", "&&")
+        painter = QStylePainter(self)
+        painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
+
+    def show_details(self):
+        dialog = QDialog(self.window())
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle("Detalhes da mensagem")
+        dialog.resize(660, 340)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(16)
+        heading = QLabel("Mensagem completa")
+        heading.setObjectName("sectionTitle")
+        layout.addWidget(heading)
+        message = QPlainTextEdit(self.text())
+        message.setReadOnly(True)
+        layout.addWidget(message)
+        close = QPushButton("Fechar")
+        close.setDefault(True)
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        style_title_bar(dialog)
+        dialog.open()
+
+
+class TableItem(QTableWidgetItem):
+    def sort_key(self):
+        try:
+            number = Decimal(self.text())
+            if number.is_finite():
+                return 0, number
+        except InvalidOperation:
+            pass
+        return 1, self.text().casefold()
+
+    def __lt__(self, other):
+        return self.sort_key() < other.sort_key()
 
 
 class Window(QMainWindow):
@@ -46,30 +125,57 @@ class Window(QMainWindow):
         self.discovered_symbols, self.stored_contracts = [], []
         self.connected_account = None
         self.loaded_strategy = None
+        self.action_button = None
+        self.busy_buttons = {}
+        self.pending_jobs = {}
+        self.pending_requests = 0
+        self.animation_frame = 0
         self.setWindowTitle("WDO Monster · Conta demo")
-        self.setFont(QFont("Segoe UI", 10))
+        self.setWindowIcon(QIcon(str(Path(__file__).parent / "assets" / "wdo-monster.ico")))
+        palette = QPalette()
+        for role, color in {"Window": "#101114", "WindowText": "#e8eaf0", "Base": "#121419",
+                            "AlternateBase": "#20232b", "Text": "#e8eaf0", "Button": "#252832",
+                            "ButtonText": "#e8eaf0", "Highlight": "#66551a", "HighlightedText": "#ffffff",
+                            "ToolTipBase": "#262932", "ToolTipText": "#fafafa", "PlaceholderText": "#a6adbc",
+                            "Link": "#facc15"}.items():
+            palette.setColor(getattr(QPalette.ColorRole, role), QColor(color))
+        self.setPalette(palette)
+        if "Roboto" not in QFontDatabase.families():
+            QFontDatabase.addApplicationFont(str(Path(__file__).parent / "assets" / "Roboto.ttf"))
+        self.setFont(QFont("Roboto", 10))
         self.resize(1320, 900)
-        self.setStyleSheet("""
-            QMainWindow,QWidget { background:#101827; color:#e2e8f0; font-size:13px; }
-            QTabWidget::pane { border:1px solid #334155; }
-            QTabBar::tab { padding:12px 18px; background:#182438; }
-            QTabBar::tab:selected { background:#254565; color:#7dd3fc; }
-            QPushButton { background:#254565; border:1px solid #3a607f; border-radius:5px; padding:9px 14px; }
-            QPushButton:hover { background:#356080; }
-            QLineEdit,QPlainTextEdit,QComboBox,QSpinBox,QDoubleSpinBox,QDateEdit,QDateTimeEdit {
-                background:#182438; border:1px solid #334155; border-radius:4px; padding:5px; }
-            QTableWidget { background:#131e30; gridline-color:#334155; alternate-background-color:#182438; }
-            QHeaderView::section { background:#254565; padding:7px; border:0; }
-            QLabel#title { font-size:25px; font-weight:700; color:#7dd3fc; }
-        """)
+        self.setStyleSheet(STYLE)
         root = QWidget()
+        root.setObjectName("root")
         layout = QVBoxLayout(root)
-        title = QLabel("WDO MONSTER  /  DEMO")
+        layout.setContentsMargins(24, 20, 24, 16)
+        layout.setSpacing(12)
+        header = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(self.windowIcon().pixmap(36, 36))
+        header.addWidget(logo)
+        title = QLabel("WDO Monster  /  Demo")
         title.setObjectName("title")
-        layout.addWidget(title)
-        self.notice = QLabel("Conectando ao backend local…")
-        self.notice.setWordWrap(True)
-        layout.addWidget(self.notice)
+        header.addWidget(title)
+        header.addStretch()
+        notices = QVBoxLayout()
+        notices.setSpacing(6)
+        header.addLayout(notices)
+        layout.addLayout(header)
+        self.notice = NoticeButton("Conectando ao backend local…")
+        self.notice.setObjectName("notice")
+        self.set_notice("Conectando ao backend local…", "info")
+        notices.addWidget(self.notice)
+        self.feedback = NoticeButton()
+        self.feedback.setObjectName("feedback")
+        self.feedback.hide()
+        notices.addWidget(self.feedback)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(4)
+        self.progress.hide()
+        layout.addWidget(self.progress)
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs)
         self.setCentralWidget(root)
@@ -79,17 +185,93 @@ class Window(QMainWindow):
         self._expert_tab()
         self._settings_tab()
         self._history_tab()
+        for signal in [self.name.textChanged, self.description.textChanged, self.code.textChanged,
+                       self.timeframe.currentTextChanged, self.risk.valueChanged,
+                       self.daily.valueChanged, self.contract_cap.valueChanged, self.stop_atr.valueChanged,
+                       self.target_r.valueChanged]:
+            signal.connect(self.update_action_buttons)
+        self.update_action_buttons()
         self.socket = QWebSocket()
         self.socket.textMessageReceived.connect(self._event)
         self.socket.disconnected.connect(
-            lambda: self.notice.setText("Backend desconectado. O estado da operação é desconhecido.")
+            lambda: self.set_notice("Backend desconectado. O estado da operação é desconhecido.", "error")
         )
+        self.animation = QTimer(self)
+        self.animation.timeout.connect(self.animate_loading)
+        self.animation.start(120)
         QTimer.singleShot(100, self.refresh)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(8000)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        style_title_bar(self)
+
+    def set_notice(self, text, tone="info", feedback=False):
+        label = self.feedback if feedback else self.notice
+        message = f"{dict(info='Em andamento', success='Sucesso', warning='Atenção', error='Erro')[tone]}  ·  {text}"
+        if not feedback and label.text() == message and label.property("tone") == tone:
+            return
+        label.setText(message)
+        label.setProperty("tone", tone)
+        label.style().unpolish(label)
+        label.style().polish(label)
+        label.show()
+        label.dismiss_timer.start()
+
+    def animate_loading(self):
+        self.animation_frame += 1
+        for button, label in self.busy_buttons.items():
+            button.setText(f"{'◐◓◑◒'[self.animation_frame % 4]}  {label}…")
+        self.progress.setVisible(bool(self.pending_requests or self.pending_jobs))
+
+    def finish_button(self, button):
+        if button in self.busy_buttons:
+            button.setText(self.busy_buttons.pop(button))
+            button.setEnabled(True)
+            self.update_action_buttons()
+
+    def strategy_values(self):
+        return (self.name.text(), self.description.text(), self.code.toPlainText(),
+                self.timeframe.currentText(), self.risk.value(), self.daily.value(),
+                self.contract_cap.value(), self.stop_atr.value(), self.target_r.value())
+
+    def update_action_buttons(self):
+        self.strategy_backtest_button.setEnabled(bool(self.selected(self.strategy_table)))
+        self.expert_backtest_button.setEnabled(bool(self.selected(self.expert_table)))
+        self.save_strategy_button.setEnabled(
+            self.strategy_values() != self.strategy_baseline and self.save_strategy_button not in self.busy_buttons
+        )
+        row = self.selected(self.expert_table)
+        reviewable = bool(row and row["status"] not in ("approved", "rejected"))
+        reviewing = any(button in self.busy_buttons for button in (self.approve_button, self.reject_button))
+        for button in (self.approve_button, self.reject_button):
+            button.setEnabled(reviewable and not reviewing)
+
+    def track_jobs(self, path, rows):
+        for row in rows:
+            key = (path, str(row["id"]))
+            if key not in self.pending_jobs or row["status"] not in ("completed", "failed"):
+                continue
+            button = self.pending_jobs.pop(key)
+            label = self.busy_buttons.get(button, "Tarefa")
+            self.finish_button(button)
+            failed = row["status"] == "failed"
+            message = f"{label}: {row.get('error') or 'falha na execução.'}" if failed else f"{label}: concluído."
+            self.set_notice(message, "error" if failed else "success", feedback=True)
+
     def request(self, method, path, payload=None, callback=None, quiet=False):
+        button = self.action_button if not quiet else None
+        if button is not None:
+            if button in self.busy_buttons:
+                return
+            self.busy_buttons[button] = button.text()
+            button.setEnabled(False)
+            self.update_action_buttons()
+            self.set_notice(f"{button.text()}: enviando solicitação…", feedback=True)
+        self.pending_requests += 1
+        self.animate_loading()
         request = QNetworkRequest(QUrl(self.base + path))
         request.setRawHeader(b"Authorization", ("Bearer " + self.token).encode())
         request.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, "application/json")
@@ -104,50 +286,164 @@ class Window(QMainWindow):
                 data = json.loads(raw) if raw else {}
             except ValueError:
                 data = {"detail": raw}
-            if reply.error() != QNetworkReply.NetworkError.NoError:
-                message = str(data.get("detail", reply.errorString()))
-                self.notice.setText(message)
-                if not quiet:
-                    QMessageBox.warning(self, "WDO Monster", message)
-            elif callback:
-                callback(data)
-            reply.deleteLater()
+            self.pending_requests -= 1
+            try:
+                if reply.error() != QNetworkReply.NetworkError.NoError:
+                    detail = data.get("detail") if isinstance(data, dict) else None
+                    if isinstance(detail, list):
+                        detail = "\n".join(f"{' / '.join(map(str, e.get('loc', [])))}: {e.get('msg', '')}" for e in detail)
+                    message = str(detail or reply.errorString())
+                    self.set_notice(message, "error", feedback=not quiet)
+                else:
+                    job_path = "/ai" if path.startswith("/ai/") else path
+                    if method == "POST" and job_path in ("/backtests", "/collections", "/ai") and data.get("id"):
+                        self.pending_jobs[(job_path, str(data["id"]))] = button
+                        self.set_notice("Tarefa em execução. Acompanhe os resultados nas tabelas.", feedback=True)
+                    elif not quiet and button:
+                        self.set_notice(f"{self.busy_buttons[button]}: concluído.", "success", feedback=True)
+                    if method == "GET" and path in ("/backtests", "/collections", "/ai"):
+                        self.track_jobs(path, data)
+                    if callback:
+                        callback(data)
+            finally:
+                if button not in self.pending_jobs.values():
+                    self.finish_button(button)
+                self.animate_loading()
+                reply.deleteLater()
 
         reply.finished.connect(finished)
 
     def page(self, name):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setObjectName("page")
         widget = QWidget()
+        widget.setObjectName("pageContent")
         layout = QVBoxLayout(widget)
-        self.tabs.addTab(widget, name)
+        layout.setContentsMargins(4, 12, 10, 10)
+        layout.setSpacing(12)
+        title = QLabel(name)
+        title.setObjectName("pageTitle")
+        layout.addWidget(title)
+        scroll.setWidget(widget)
+        self.tabs.addTab(scroll, name)
         return widget, layout
 
-    def button(self, label, callback, layout):
+    def card(self, layout, title):
+        frame = QFrame()
+        frame.setObjectName("card")
+        content = QVBoxLayout(frame)
+        content.setContentsMargins(14, 12, 14, 12)
+        content.setSpacing(10)
+        heading = QLabel(title)
+        heading.setObjectName("sectionTitle")
+        content.addWidget(heading)
+        content.addSpacing(6)
+        layout.addWidget(frame)
+        return content
+
+    def fields(self, layout, fields):
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(10)
+        for index, (text, widget) in enumerate(fields):
+            row, column = divmod(index, 2)
+            label = QLabel(text)
+            label.setBuddy(widget)
+            widget.setMaximumWidth(360)
+            grid.addWidget(label, row * 2, column)
+            grid.addWidget(widget, row * 2 + 1, column)
+        layout.addLayout(grid)
+
+    def button(self, label, callback, layout, role=None):
         button = QPushButton(label)
-        button.clicked.connect(callback)
+        button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        if role:
+            button.setProperty("role", role)
+
+        def clicked():
+            self.action_button = button
+            try:
+                callback()
+            finally:
+                self.action_button = None
+
+        button.clicked.connect(clicked)
         layout.addWidget(button)
         return button
 
-    def table(self, headers, layout):
+    def table(self, headers, layout, title):
+        content = self.card(layout, title)
         table = QTableWidget(0, len(headers))
         table.setHorizontalHeaderLabels(headers)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.setAlternatingRowColors(True)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(table)
+        table.setShowGrid(False)
+        table.setMinimumHeight(150)
+        table.setWordWrap(False)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(30)
+        table.verticalHeader().setMinimumSectionSize(28)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        table.horizontalHeader().setDefaultSectionSize(150)
+        table.horizontalHeader().setStretchLastSection(True)
+        table.horizontalHeader().sectionHandleDoubleClicked.connect(table.resizeColumnToContents)
+        table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        table.setSortingEnabled(True)
+        shell = QFrame()
+        shell.setObjectName("tableShell")
+        shell_layout = QVBoxLayout(shell)
+        shell_layout.setContentsMargins(6, 6, 6, 6)
+        shell_layout.addWidget(table)
+        content.addWidget(shell)
         return table
 
     def fill_table(self, table, rows):
-        table.setRowCount(len(rows))
-        for i, row in enumerate(rows):
-            for j, value in enumerate(row):
-                table.setItem(i, j, QTableWidgetItem(str(value)))
+        selected = table.item(table.currentRow(), 0)
+        selected_id = selected.text() if selected else None
+        blocked = table.blockSignals(True)
+        sorting = table.isSortingEnabled()
+        table.setSortingEnabled(False)
+        try:
+            table.setRowCount(len(rows))
+            for i, row in enumerate(rows):
+                for j, value in enumerate(row):
+                    item = TableItem(str(value))
+                    item.setToolTip(str(value))
+                    color = {"completed": "#86efac", "approved": "#86efac", "failed": "#fda4af",
+                             "rejected": "#fda4af", "running": "#fde047", "queued": "#fdba74",
+                             "pending": "#fdba74"}.get(str(value))
+                    if color:
+                        item.setForeground(QColor(color))
+                    table.setItem(i, j, item)
+        finally:
+            table.setSortingEnabled(sorting)
+            table.clearSelection()
+            table.setCurrentCell(-1, -1)
+            if selected_id is not None:
+                for row in range(table.rowCount()):
+                    if table.item(row, 0) and table.item(row, 0).text() == selected_id:
+                        table.setCurrentCell(row, 0)
+                        break
+            table.blockSignals(blocked)
 
     def _operation_tab(self):
         _, layout = self.page("Operação")
+        metrics = QHBoxLayout()
+        self.metrics = {}
+        for key, label in [("equity", "Patrimônio"), ("symbol", "Contrato"),
+                           ("strategy", "Estratégia ativa"), ("positions", "Posições abertas")]:
+            content = self.card(metrics, label)
+            value = QLabel("—")
+            value.setObjectName("metric")
+            content.addWidget(value)
+            self.metrics[key] = value
+        controls = self.card(layout, "Controle da operação")
         actions = QHBoxLayout()
-        layout.addLayout(actions)
+        controls.addLayout(actions)
         for text, route in [
             ("Conectar MT5", "/connect"),
             ("Iniciar", "/start"),
@@ -161,32 +457,46 @@ class Window(QMainWindow):
                     "POST", path, callback=lambda _: self.refresh()
                 ),
                 actions,
+                role="secondary",
             )
         self.button(
             "Analisar agora",
             lambda: self.request("POST", "/ai/switch", callback=lambda _: self.refresh()),
             actions,
+            role="secondary",
         )
-        self.summary = QLabel("Aguardando conexão")
-        self.summary.setStyleSheet("font-size:18px; padding:20px; background:#182438;")
-        self.summary.setWordWrap(True)
-        layout.addWidget(self.summary)
+        actions.addStretch()
+        details = QVBoxLayout()
+        details.setSpacing(6)
+        controls.addLayout(details)
+        self.operation_fields = {}
+        for key, title in [("mt5", "Status MT5"), ("account", "Conta DEMO"), ("capital", "Capital inicial do dia"),
+                           ("blocked", "Bloqueio global")]:
+            value = QLabel(f"{title}: —")
+            value.setObjectName("operationValue")
+            value.setTextFormat(Qt.TextFormat.PlainText)
+            details.addWidget(value)
+            self.operation_fields[key] = value
+        self.operation_status = QLabel("Operação: aguardando conexão")
+        self.operation_status.setObjectName("operationValue")
+        details.addWidget(self.operation_status)
+        layout.addLayout(metrics)
         self.positions = self.table(
-            ["Ticket", "Contrato", "Direção", "Volume", "Entrada", "Stop", "Alvo", "Resultado"], layout
-        )
-        layout.addWidget(
-            QLabel(
-                "Pausar bloqueia entradas e mantém a gestão de posições. Fechar esta janela mantém o motor ativo."
-            )
+            ["Ticket", "Contrato", "Direção", "Volume", "Entrada", "Stop", "Alvo", "Resultado"], layout,
+            "Posições abertas"
         )
 
     def _strategy_tab(self):
         _, layout = self.page("Estratégias")
         self.strategy_table = self.table(
-            ["ID", "Nome", "Versão", "Status", "Risco %", "Limite diário %", "Contratos"], layout
+            ["ID", "Nome", "Versão", "Status", "Risco %", "Limite diário %", "Contratos"], layout,
+            "Catálogo de estratégias"
         )
         self.strategy_table.itemSelectionChanged.connect(self.select_strategy)
-        form = QFormLayout()
+        self.strategy_table.setMaximumHeight(180)
+        editors = QHBoxLayout()
+        layout.addLayout(editors)
+        editor = self.card(editors, "Parâmetros da estratégia")
         self.name = QLineEdit()
         self.description = QLineEdit()
         self.timeframe = QComboBox()
@@ -197,7 +507,7 @@ class Window(QMainWindow):
         self.contract_cap.setRange(1, 100)
         self.stop_atr = self.decimal(0.01, 100, 1.5)
         self.target_r = self.decimal(0.01, 100, 2)
-        for label, widget in [
+        self.fields(editor, [
             ("Nome", self.name),
             ("Descrição", self.description),
             ("Candles (min)", self.timeframe),
@@ -206,17 +516,23 @@ class Window(QMainWindow):
             ("Máximo de contratos", self.contract_cap),
             ("Stop ATR", self.stop_atr),
             ("Alvo R", self.target_r),
-        ]:
-            form.addRow(label, widget)
-        layout.addLayout(form)
+        ])
+        code_card = self.card(editors, "Código Python")
         self.code = QPlainTextEdit()
+        self.code.setObjectName("code")
+        self.code.setMinimumHeight(220)
         self.code.setFont(QFont("Consolas", 10))
+        self.code.document().setDefaultFont(QFont("Consolas", 10))
+        self.code.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.code_highlighter = PythonHighlighter(self.code.document())
         self.code.setPlaceholderText("def on_bar(context, state, params):\n    return {'side': 'none'}")
-        layout.addWidget(self.code)
+        code_card.addWidget(self.code)
         row = QHBoxLayout()
         layout.addLayout(row)
-        self.button("Salvar como nova versão pendente", self.save_version, row)
-        self.button("Usar no backtest", self.use_backtest, row)
+        self.save_strategy_button = self.button("Salvar como nova versão pendente", self.save_version, row)
+        self.strategy_baseline = self.strategy_values()
+        self.strategy_backtest_button = self.button("Usar no backtest", self.use_backtest, row)
+        row.addStretch()
 
     @staticmethod
     def decimal(low, high, value):
@@ -228,7 +544,9 @@ class Window(QMainWindow):
 
     def _backtest_tab(self):
         _, layout = self.page("Backtest")
-        form = QFormLayout()
+        panels = QHBoxLayout()
+        layout.addLayout(panels)
+        setup = self.card(panels, "Simular uma estratégia")
         self.bt_strategy, self.bt_symbol = QComboBox(), QComboBox()
         self.bt_symbol.setEditable(True)
         now = datetime.now(SP)
@@ -243,7 +561,7 @@ class Window(QMainWindow):
         self.bt_capital = self.decimal(1, 1e12, 10000)
         self.bt_slippage = self.decimal(0, 100, 1)
         self.bt_validation = self.decimal(1, 99, 30)
-        for label, widget in [
+        self.fields(setup, [
             ("Estratégia / versão", self.bt_strategy),
             ("Contrato histórico", self.bt_symbol),
             ("Início (São Paulo)", self.bt_start),
@@ -251,47 +569,58 @@ class Window(QMainWindow):
             ("Capital inicial", self.bt_capital),
             ("Slippage (ticks)", self.bt_slippage),
             ("Parcela de validação (%)", self.bt_validation),
-        ]:
-            form.addRow(label, widget)
-        layout.addLayout(form)
-        self.button("Coletar histórico deste contrato e período", self.collect_history, layout)
-        self.button("Executar backtest", self.run_backtest, layout)
-        self.bt_table = self.table(["ID", "Estratégia", "Status", "Resultado", "Drawdown", "Erro"], layout)
+        ])
+        actions = QHBoxLayout()
+        setup.addLayout(actions)
+        self.button("Coletar período", self.collect_history, actions, role="secondary")
+        self.button("Executar backtest", self.run_backtest, actions)
+        actions.addStretch()
+        self.bt_table = self.table(["ID", "Estratégia", "Status", "Resultado", "Drawdown", "Erro"], layout,
+                                   "Execuções de backtest")
         self.bt_table.itemSelectionChanged.connect(self.select_backtest)
         self.bt_report = QPlainTextEdit()
         self.bt_report.setReadOnly(True)
-        layout.addWidget(self.bt_report)
+        self.bt_report.setMinimumHeight(220)
+        self.card(panels, "Relatório da simulação").addWidget(self.bt_report)
 
     def _expert_tab(self):
-        _, layout = self.page("EXPERT")
+        _, layout = self.page("Expert")
         self.button(
             "Solicitar nova proposta",
             lambda: self.request("POST", "/ai/expert", callback=lambda _: self.refresh()),
             layout,
         )
-        self.expert_table = self.table(["ID", "Estratégia", "Versão", "Status", "Origem"], layout)
+        self.expert_table = self.table(["ID", "Estratégia", "Versão", "Status", "Origem"], layout,
+                                       "Versões para revisão")
         self.expert_table.itemSelectionChanged.connect(self.select_expert)
         self.expert_details = QPlainTextEdit()
         self.expert_details.setReadOnly(True)
         self.expert_details.setFont(QFont("Consolas", 10))
-        layout.addWidget(self.expert_details)
+        self.expert_details.setMinimumHeight(160)
+        panels = QHBoxLayout()
+        layout.addLayout(panels)
+        self.card(panels, "Proposta e resultados").addWidget(self.expert_details)
+        self.expert_code = QPlainTextEdit()
+        self.expert_code.setObjectName("code")
+        self.expert_code.setFont(QFont("Consolas", 10))
+        self.expert_code.document().setDefaultFont(QFont("Consolas", 10))
+        self.expert_code.setReadOnly(True)
+        self.expert_code.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.expert_code.setMinimumHeight(240)
+        self.expert_highlighter = PythonHighlighter(self.expert_code.document())
+        self.card(panels, "Código Python da proposta").addWidget(self.expert_code)
         row = QHBoxLayout()
         layout.addLayout(row)
-        self.button("Rodar backtest normal", self.expert_backtest, row)
-        self.button("Aprovar versão selecionada", lambda: self.review(True), row)
-        self.button("Rejeitar versão selecionada", lambda: self.review(False), row)
-        layout.addWidget(
-            QLabel(
-                "Código pendente só roda quando você inicia o backtest. Aprovação libera a versão ao SWITCH."
-            )
-        )
+        self.expert_backtest_button = self.button("Rodar backtest normal", self.expert_backtest, row)
+        self.approve_button = self.button("Aprovar versão selecionada", lambda: self.review(True), row)
+        self.reject_button = self.button("Rejeitar versão selecionada", lambda: self.review(False), row, role="danger")
+        row.addStretch()
 
     def _settings_tab(self):
         _, layout = self.page("Configurações")
-        form = QFormLayout()
-        self.account_id = QLineEdit()
-        self.account_id.setReadOnly(True)
-        self.account_id.setPlaceholderText("Conecte o MT5 para identificar a conta")
+        panels = QHBoxLayout()
+        layout.addLayout(panels)
+        account_card = self.card(panels, "Contrato e limites de risco")
         self.symbol = QComboBox()
         self.global_daily = self.decimal(0.01, 5, 5)
         self.global_cap = QSpinBox()
@@ -302,32 +631,23 @@ class Window(QMainWindow):
         self.calendar_until.setCalendarPopup(True)
         self.calendar_until.setDate(datetime.now(SP).date())
         self.calendar_confirm = QCheckBox("Revisei os horários especiais da B3 para o período informado")
-        for label, widget in [
-            ("Conta demo (MT5)", self.account_id),
+        self.fields(account_card, [
             ("Contrato WDO", self.symbol),
             ("Perda global diária (%)", self.global_daily),
             ("Máximo global de contratos", self.global_cap),
             ("Spread máximo (ticks)", self.spread),
             ("Calendário revisado até", self.calendar_until),
-        ]:
-            form.addRow(label, widget)
-        layout.addLayout(form)
+        ])
         self.button(
             "Buscar contratos no MT5",
             lambda: self.request("GET", "/symbols", callback=self.load_symbols),
-            layout,
+            account_card,
         )
+        account_card.addStretch()
+        layout.addStretch()
+        layout = self.card(panels, "Calendário de negociação")
         layout.addWidget(
-            QLabel("Feriados nacionais: coletados automaticamente da Brasil API ao salvar/iniciar")
-        )
-        self.holidays = QPlainTextEdit()
-        self.holidays.setReadOnly(True)
-        self.holidays.setMaximumHeight(100)
-        layout.addWidget(self.holidays)
-        layout.addWidget(
-            QLabel(
-                "Sessões especiais: uma linha por data, no formato YYYY-MM-DD HH:MM HH:MM (abertura e fechamento)"
-            )
+            QLabel("Sessões especiais · YYYY-MM-DD HH:MM HH:MM · uma linha por data, com abertura e fechamento.")
         )
         self.sessions = QPlainTextEdit()
         self.sessions.setMaximumHeight(100)
@@ -338,9 +658,14 @@ class Window(QMainWindow):
 
     def _history_tab(self):
         _, layout = self.page("Histórico")
-        self.history = self.table(["Data", "Evento", "Detalhes"], layout)
-        self.ai_table = self.table(["Data", "Análise", "Status", "Resultado / erro"], layout)
-        self.collection_table = self.table(["Data", "Coleta histórica", "Status", "Resultado / erro"], layout)
+        self.history = self.table(["Data", "Evento", "Detalhes"], layout,
+                                  "Eventos da operação")
+        analyses = QHBoxLayout()
+        layout.addLayout(analyses)
+        self.ai_table = self.table(["Data", "Análise", "Status", "Resultado / erro"], analyses,
+                                   "Análises de inteligência artificial")
+        self.collection_table = self.table(["Data", "Coleta histórica", "Status", "Resultado / erro"], analyses,
+                                           "Coletas de dados históricos")
 
     def refresh(self):
         self.request("GET", "/state", callback=self.show_state, quiet=True)
@@ -402,18 +727,30 @@ class Window(QMainWindow):
     def show_state(self, state):
         account = state.get("account") or {}
         self.connected_account = account.get("login") if state["connected"] else None
-        self.account_id.setText(str(self.connected_account or self.settings.get("confirmed_account") or ""))
         day = state.get("day") or {}
-        mode = "OPERANDO" if state["running"] else "ENTRADAS PAUSADAS"
-        self.notice.setText(
-            state.get("error")
-            or ("Recuperando ticks históricos…" if state["catching_up"] else "Motor conectado")
-        )
-        self.summary.setText(
-            f"{mode}  ·  {state.get('symbol') or 'Sem contrato'}  ·  Estratégia {state.get('active_strategy') or 'nenhuma'}\n"
-            f"Conta {account.get('login', '—')}  |  Patrimônio {account.get('equity', '—')}  |  Capital inicial diário {day.get('e0', '—')}\n"
-            f"Bloqueio global: {'SIM' if day.get('blocked') else 'não'}  |  Posições: {len(state['positions'])}"
-        )
+        mode = "Operando" if state["running"] else "Entradas pausadas"
+        error = state.get("error")
+        connected = state["connected"]
+        message = error or ("Recuperando ticks históricos…" if state["catching_up"]
+                            else "Motor conectado" if connected else "MT5 desconectado. Conecte para operar.")
+        self.set_notice(message, "error" if error else "warning" if not connected
+                        else "info" if state["catching_up"] else "success")
+        for key, value in dict(equity=brl(account.get("equity")), symbol=state.get("symbol") or "—",
+                               strategy=state.get("active_strategy") or "—", positions=len(state["positions"])).items():
+            self.metrics[key].setText(str(value))
+        self.operation_status.setText(f"Operação: {mode if connected else 'aguardando conexão'}")
+        self.operation_status.setProperty("stateTone", "warning" if not connected or not state["running"] else "success")
+        self.operation_status.style().unpolish(self.operation_status)
+        self.operation_status.style().polish(self.operation_status)
+        for key, value in dict(mt5=f"Status MT5: {'Conectado' if connected else 'Desconectado'}",
+                               account=f"Conta DEMO: {account.get('login') or self.settings.get('confirmed_account') or '—'}",
+                               capital=f"Capital inicial do dia: {brl(day.get('e0'))}",
+                               blocked=f"Bloqueio global: {'Ativo · entradas bloqueadas' if day.get('blocked') else 'Inativo'}").items():
+            self.operation_fields[key].setText(value)
+        blocked = self.operation_fields["blocked"]
+        blocked.setProperty("stateTone", "error" if day.get("blocked") else "success")
+        blocked.style().unpolish(blocked)
+        blocked.style().polish(blocked)
         self.fill_table(
             self.positions,
             [
@@ -460,15 +797,17 @@ class Window(QMainWindow):
         index = self.bt_strategy.findData(selected)
         if index >= 0:
             self.bt_strategy.setCurrentIndex(index)
+        self.select_expert()
 
     def selected(self, table):
         row = table.currentRow()
-        if row < 0 or table.item(row, 0) is None:
+        if row < 0 or not table.selectionModel().hasSelection() or table.item(row, 0) is None:
             return None
         sid = int(table.item(row, 0).text())
         return next((s for s in self.strategies if s["id"] == sid), None)
 
     def select_strategy(self):
+        self.update_action_buttons()
         row = self.selected(self.strategy_table)
         if not row:
             return
@@ -486,8 +825,13 @@ class Window(QMainWindow):
         ]:
             widget.setValue(float(p[key]))
         self.contract_cap.setValue(p["max_contracts"])
+        self.strategy_baseline = self.strategy_values()
+        self.update_action_buttons()
 
     def save_version(self):
+        snapshot = self.strategy_values()
+        if snapshot == self.strategy_baseline or self.save_strategy_button in self.busy_buttons:
+            return
         parent = self.loaded_strategy
         params = dict(parent["params"]) if parent else {"algorithm": "custom"}
         params.update(
@@ -498,6 +842,13 @@ class Window(QMainWindow):
             stop_atr=str(self.stop_atr.value()),
             target_r=str(self.target_r.value()),
         )
+
+        def saved(_):
+            if self.loaded_strategy is parent:
+                self.strategy_baseline = snapshot
+            self.update_action_buttons()
+            self.refresh()
+
         self.request(
             "POST",
             "/strategies",
@@ -508,7 +859,7 @@ class Window(QMainWindow):
                 params=params,
                 parent_id=parent["id"] if parent else None,
             ),
-            callback=lambda _: self.refresh(),
+            callback=saved,
         )
 
     def use_backtest(self):
@@ -516,6 +867,8 @@ class Window(QMainWindow):
         if row:
             self.bt_strategy.setCurrentIndex(self.bt_strategy.findData(row["id"]))
             self.tabs.setCurrentIndex(2)
+        else:
+            self.set_notice("Selecione uma estratégia para usar no backtest.", "warning", feedback=True)
 
     def run_backtest(self):
         def dt(widget):
@@ -545,9 +898,7 @@ class Window(QMainWindow):
                 start=self.bt_start.dateTime().toPython().replace(tzinfo=SP).isoformat(),
                 end=self.bt_end.dateTime().toPython().replace(tzinfo=SP).isoformat(),
             ),
-            callback=lambda _: self.notice.setText(
-                "Coleta histórica iniciada. Acompanhe o evento de conclusão no Histórico."
-            ),
+            callback=lambda _: self.refresh(),
         )
 
     def show_backtests(self, rows):
@@ -601,7 +952,7 @@ class Window(QMainWindow):
             "Desenvolvimento: " + str(r["segments"]["development"]),
             "Validação: " + str(r["segments"]["validation"]),
             "",
-            "OPERAÇÕES",
+            "Operações",
         ]
         for trade in r["trades"]:
             lines.append(
@@ -613,32 +964,48 @@ class Window(QMainWindow):
 
     def select_expert(self):
         row = self.selected(self.expert_table)
+        self.update_action_buttons()
         if row:
             results = [r for r in self.results if r["strategy_id"] == row["id"]]
             self.expert_details.setPlainText(
                 row["description"]
                 + "\n\n"
                 + json.dumps(row["params"], ensure_ascii=False, indent=2)
-                + "\n\nBACKTESTS DESTA VERSÃO\n"
+                + "\n\nBacktests desta versão\n"
                 + json.dumps(results, ensure_ascii=False, indent=2)
-                + "\n\n"
-                + row["code"]
             )
+            self.expert_code.setPlainText(row["code"])
 
     def expert_backtest(self):
         row = self.selected(self.expert_table)
         if row:
             self.bt_strategy.setCurrentIndex(self.bt_strategy.findData(row["id"]))
             self.tabs.setCurrentIndex(2)
+        else:
+            self.set_notice("Selecione uma versão para usar no backtest.", "warning", feedback=True)
 
     def review(self, approve):
         row = self.selected(self.expert_table)
         if row:
+            if row["status"] in ("approved", "rejected") or any(
+                button in self.busy_buttons for button in (self.approve_button, self.reject_button)
+            ):
+                return
+
+            def reviewed(_):
+                self.show_strategies([
+                    dict(strategy, status="approved" if approve else "rejected")
+                    if strategy["id"] == row["id"] else strategy for strategy in self.strategies
+                ])
+                self.refresh()
+
             self.request(
                 "POST",
                 f"/strategies/{row['id']}/{'approve' if approve else 'reject'}",
-                callback=lambda _: self.refresh(),
+                callback=reviewed,
             )
+        else:
+            self.set_notice("Selecione uma versão para revisar.", "warning", feedback=True)
 
     def show_contracts(self, rows):
         self.stored_contracts = rows
@@ -668,13 +1035,11 @@ class Window(QMainWindow):
 
     def show_settings(self, data):
         self.settings = data
-        self.account_id.setText(str(self.connected_account or data["confirmed_account"] or ""))
         if data["symbol"]:
             self.symbol.addItem(data["symbol"])
         self.global_daily.setValue(float(data["limits"]["daily_pct"]))
         self.global_cap.setValue(data["limits"]["max_contracts"])
         self.spread.setValue(float(data["limits"]["max_spread_ticks"]))
-        self.holidays.setPlainText("\n".join(data["holidays"]))
         self.sessions.setPlainText(
             "\n".join(
                 f"{day} {data['session_starts'].get(day, '09:00')} {data['session_ends'].get(day, '18:00')}"
@@ -689,11 +1054,12 @@ class Window(QMainWindow):
 
     def save_settings(self):
         if not self.calendar_confirm.isChecked():
-            QMessageBox.warning(
-                self, "Calendário", "Revise e confirme os horários das sessões especiais da B3."
-            )
+            self.set_notice("Revise e confirme os horários das sessões especiais da B3.", "warning", feedback=True)
             return
         try:
+            account = self.connected_account or self.settings.get("confirmed_account")
+            if account is None:
+                raise ValueError("Conecte o MT5 para identificar a conta demo.")
             starts, ends = {}, {}
             for line in self.sessions.toPlainText().splitlines():
                 if line.strip():
@@ -701,7 +1067,7 @@ class Window(QMainWindow):
                     starts[day], ends[day] = start, end
             payload = dict(
                 symbol=self.symbol.currentText(),
-                confirmed_account=int(self.account_id.text()),
+                confirmed_account=account,
                 limits=dict(
                     daily_pct=str(self.global_daily.value()),
                     max_contracts=self.global_cap.value(),
@@ -719,10 +1085,11 @@ class Window(QMainWindow):
                 callback=lambda _: self.request("GET", "/settings", callback=self.show_settings),
             )
         except ValueError as exc:
-            QMessageBox.warning(self, "Configurações", str(exc))
+            self.set_notice(f"Confira a conta conectada e as sessões especiais: {exc}", "warning", feedback=True)
 
     def closeEvent(self, event):
         self.timer.stop()
+        self.animation.stop()
         self.socket.close()
         event.accept()
 
@@ -746,7 +1113,9 @@ def launch(env):
                 stderr=log,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+    set_app_identity()
     app = QApplication(sys.argv)
     window = Window(env)
-    window.show()
+    app.setWindowIcon(window.windowIcon())
+    window.showMaximized()
     sys.exit(app.exec())

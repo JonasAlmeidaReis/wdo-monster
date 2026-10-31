@@ -23,6 +23,8 @@ def test_launch_starts_backend_when_connection_fails(monkeypatch, tmp_path, erro
     monkeypatch.setattr(desktop, "QApplication", Mock(return_value=app))
     window = Mock()
     monkeypatch.setattr(desktop, "Window", Mock(return_value=window))
+    identity = Mock()
+    monkeypatch.setattr(desktop, "set_app_identity", identity)
 
     with pytest.raises(SystemExit) as exc:
         desktop.launch(SimpleNamespace(port=18765, api_token=SecretStr("test-token")))
@@ -30,7 +32,10 @@ def test_launch_starts_backend_when_connection_fails(monkeypatch, tmp_path, erro
     assert exc.value.code == 0
     assert popen.call_args.args[0] == [desktop.sys.executable, "-m", "wdo_monster", "backend"]
     assert (tmp_path / ".local" / "backend.log").exists()
-    window.show.assert_called_once()
+    window.showMaximized.assert_called_once()
+    window.showFullScreen.assert_not_called()
+    identity.assert_called_once()
+    app.setWindowIcon.assert_called_once_with(window.windowIcon.return_value)
     app.exec.assert_called_once()
 
 
@@ -43,12 +48,492 @@ def test_desktop_builds_all_screens(tmp_path):
     QFontDatabase.addApplicationFont("C:/Windows/Fonts/segoeui.ttf")
     window = Window(SimpleNamespace(port=18765, api_token=SecretStr("test-token")))
     assert window.tabs.count() == 6
-    assert window.holidays.isReadOnly()
+    assert not hasattr(window, "holidays")
+    assert not hasattr(window, "account_id")
+    assert not window.windowIcon().isNull()
+    assert {size.width() for size in window.windowIcon().availableSizes()} >= {16, 32, 48, 256}
     window.timer.stop()
     window.show()
     window.grab().save(str(tmp_path / "desktop.png"))
     window.close()
     app.quit()
+
+
+@pytest.fixture
+def desktop_window():
+    from PySide6.QtWidgets import QApplication
+    from wdo_monster.desktop import Window
+
+    app = QApplication.instance() or QApplication([])
+    window = Window(SimpleNamespace(port=18765, api_token=SecretStr("test-token")))
+    window.timer.stop()
+    window.animation.stop()
+    window.network = Mock()
+    yield window
+    window.close()
+    app.quit()
+
+
+def network_reply(window, data, failed=False):
+    import json
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtNetwork import QNetworkReply
+
+    class Reply(QObject):
+        finished = Signal()
+
+        def readAll(self):
+            return json.dumps(data).encode()
+
+        def error(self):
+            return (QNetworkReply.NetworkError.ContentAccessDenied if failed
+                    else QNetworkReply.NetworkError.NoError)
+
+        def errorString(self):
+            return "Falha de rede"
+
+    reply = Reply()
+    window.network.sendCustomRequest.return_value = reply
+    return reply
+
+
+@pytest.fixture
+def strategy_row():
+    from wdo_monster.models import StrategyParams
+
+    return dict(id=1, name="Teste", description="Descrição", version=1, status="pending", origin="manual",
+                code="def on_bar(context, state, params):\n    return {'side': 'none'}",
+                params=StrategyParams().model_dump(mode="json"))
+
+
+@pytest.mark.parametrize("field", ["name", "description", "code", "timeframe", "risk", "daily", "contract_cap", "stop_atr", "target_r"])
+def test_save_requires_code_or_parameter_change_and_disables_on_revert(desktop_window, strategy_row, field):
+    window = desktop_window
+    assert not window.save_strategy_button.isEnabled()
+    window.show_strategies([strategy_row])
+    window.strategy_table.selectRow(0)
+    assert not window.save_strategy_button.isEnabled()
+    widget = getattr(window, field)
+    if field == "code":
+        original = widget.toPlainText()
+        widget.setPlainText(original + "\n# alteração")
+    elif field in ("name", "description"):
+        original = widget.text()
+        widget.setText(original + " alterado")
+    elif field == "timeframe":
+        original = widget.currentText()
+        widget.setCurrentText("1")
+    else:
+        original = widget.value()
+        widget.setValue(original + 1)
+    assert window.save_strategy_button.isEnabled()
+    if field == "code":
+        widget.setPlainText(original)
+    elif field in ("name", "description"):
+        widget.setText(original)
+    elif field == "timeframe":
+        widget.setCurrentText(original)
+    else:
+        widget.setValue(original)
+    assert not window.save_strategy_button.isEnabled()
+    window.save_version()
+    window.network.sendCustomRequest.assert_not_called()
+
+
+@pytest.mark.parametrize("failed,edit_during_request", [(False, False), (False, True), (True, False)])
+def test_save_button_tracks_submitted_changes(desktop_window, strategy_row, failed, edit_during_request):
+    window = desktop_window
+    window.refresh = Mock()
+    window.show_strategies([strategy_row])
+    window.strategy_table.selectRow(0)
+    window.code.appendPlainText("# alteração")
+    reply = network_reply(window, {"id": 2}, failed=failed)
+    window.save_strategy_button.click()
+    assert not window.save_strategy_button.isEnabled()
+    if edit_during_request:
+        window.code.appendPlainText("# alteração posterior ao envio")
+        assert not window.save_strategy_button.isEnabled()
+    reply.finished.emit()
+    assert window.save_strategy_button.isEnabled() == (failed or edit_during_request)
+    if not failed and not edit_during_request:
+        window.save_version()
+        window.network.sendCustomRequest.assert_called_once()
+
+
+@pytest.mark.parametrize("status", ["pending", "approved", "rejected"])
+def test_expert_review_buttons_follow_selection_and_status(desktop_window, strategy_row, status):
+    window = desktop_window
+    window.request = Mock()
+    assert not window.approve_button.isEnabled()
+    assert not window.reject_button.isEnabled()
+    window.show_strategies([dict(strategy_row, status=status)])
+    window.expert_table.selectRow(0)
+    assert window.approve_button.isEnabled() == (status == "pending")
+    assert window.reject_button.isEnabled() == (status == "pending")
+    if status != "pending":
+        window.review(True)
+        window.review(False)
+        window.request.assert_not_called()
+    window.expert_table.clearSelection()
+    assert not window.approve_button.isEnabled()
+    assert not window.reject_button.isEnabled()
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_review_blocks_both_buttons_during_request_and_after_success(desktop_window, strategy_row, approve):
+    window = desktop_window
+    window.refresh = Mock()
+    window.show_strategies([strategy_row])
+    window.expert_table.selectRow(0)
+    reply = network_reply(window, {"ok": True})
+    (window.approve_button if approve else window.reject_button).click()
+    assert not window.approve_button.isEnabled()
+    assert not window.reject_button.isEnabled()
+    window.select_expert()
+    assert not window.approve_button.isEnabled()
+    reply.finished.emit()
+    assert window.selected(window.expert_table)["status"] == ("approved" if approve else "rejected")
+    assert not window.approve_button.isEnabled()
+    assert not window.reject_button.isEnabled()
+
+
+def test_polling_status_update_disables_expert_review(desktop_window, strategy_row):
+    window = desktop_window
+    window.show_strategies([strategy_row])
+    window.expert_table.selectRow(0)
+    assert window.approve_button.isEnabled()
+    window.show_strategies([dict(strategy_row, status="approved")])
+    assert not window.approve_button.isEnabled()
+    assert not window.reject_button.isEnabled()
+
+
+@pytest.mark.parametrize("table_name,button_name", [
+    ("strategy_table", "strategy_backtest_button"),
+    ("expert_table", "expert_backtest_button"),
+])
+def test_backtest_shortcuts_require_selection(desktop_window, strategy_row, table_name, button_name):
+    window = desktop_window
+    table = getattr(window, table_name)
+    button = getattr(window, button_name)
+    assert not button.isEnabled()
+    window.show_strategies([strategy_row])
+    assert not button.isEnabled()
+    table.selectRow(0)
+    assert button.isEnabled()
+    button.click()
+    assert window.tabs.currentIndex() == 2
+    assert window.bt_strategy.currentData() == strategy_row["id"]
+    table.clearSelection()
+    assert not button.isEnabled()
+    window.show_strategies([])
+    assert not button.isEnabled()
+
+
+def test_saving_does_not_mark_another_selected_strategy_as_changed(desktop_window, strategy_row):
+    window = desktop_window
+    window.refresh = Mock()
+    window.show_strategies([strategy_row, dict(strategy_row, id=2, name="Outra estratégia")])
+    window.strategy_table.selectRow(0)
+    window.code.appendPlainText("# alteração")
+    reply = network_reply(window, {"id": 3})
+    window.save_strategy_button.click()
+    window.strategy_table.selectRow(1)
+    reply.finished.emit()
+    assert window.loaded_strategy["id"] == 2
+    assert not window.save_strategy_button.isEnabled()
+
+
+@pytest.mark.parametrize("path", ["/backtests", "/collections", "/ai/expert", "/ai/switch"])
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_job_button_stays_busy_until_job_finishes(desktop_window, path, status):
+    from PySide6.QtWidgets import QPushButton
+
+    window = desktop_window
+    button = QPushButton("Executar")
+    window.action_button = button
+    reply = network_reply(window, {"id": "job-1"})
+    window.request("POST", path)
+    window.action_button = None
+    assert not button.isEnabled()
+    first_frame = button.text()
+    window.animate_loading()
+    assert button.text() != first_frame
+    reply.finished.emit()
+    assert not button.isEnabled()
+    assert not window.progress.isHidden()
+    poll_path = "/ai" if path.startswith("/ai/") else path
+    reply = network_reply(window, [{"id": "job-1", "status": "running"}])
+    window.request("GET", poll_path, quiet=True)
+    reply.finished.emit()
+    assert not button.isEnabled()
+    reply = network_reply(window, [{"id": "job-1", "status": status, "error": "Falha na tarefa"}])
+    window.request("GET", poll_path, quiet=True)
+    reply.finished.emit()
+    assert button.isEnabled()
+    assert button.text() == "Executar"
+    assert window.progress.isHidden()
+    assert window.pending_requests == 0
+    assert window.pending_jobs == {}
+    assert window.feedback.property("tone") == ("error" if status == "failed" else "success")
+
+
+def test_request_failure_restores_button_and_preserves_error_on_state_refresh(desktop_window):
+    from PySide6.QtWidgets import QPushButton
+
+    window = desktop_window
+    button = QPushButton("Salvar")
+    window.action_button = button
+    reply = network_reply(window, {"detail": [{"loc": ["body", "name"], "msg": "Campo obrigatório"}]}, failed=True)
+    window.request("POST", "/strategies")
+    window.action_button = None
+    reply.finished.emit()
+    assert button.isEnabled()
+    assert button.text() == "Salvar"
+    assert "body / name: Campo obrigatório" in window.feedback.text()
+    window.show_state(dict(connected=False, running=False, catching_up=False, positions=[]))
+    assert window.notice.property("tone") == "warning"
+    assert window.feedback.property("tone") == "error"
+    assert window.progress.isHidden()
+
+
+@pytest.mark.parametrize("feedback", [False, True])
+def test_notice_opens_complete_plain_text_in_dialog(desktop_window, feedback):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QDialog, QPlainTextEdit
+
+    window = desktop_window
+    message = "Conecte uma conta demo.\n" + "Detalhes do erro <b>MT5 & conexão</b>. " * 30
+    window.set_notice(message, "error", feedback=feedback)
+    window.show()
+    QApplication.processEvents()
+    notice = window.feedback if feedback else window.notice
+    assert notice.width() <= 620
+    assert notice.height() == 40
+    QTest.mouseClick(notice, Qt.MouseButton.LeftButton)
+    dialog = next(dialog for dialog in window.findChildren(QDialog) if dialog.isVisible())
+    contents = dialog.findChild(QPlainTextEdit)
+    assert contents.isReadOnly()
+    assert contents.toPlainText() == notice.text()
+    assert message in contents.toPlainText()
+    window.set_notice("Outra mensagem", "success", feedback=feedback)
+    assert message in contents.toPlainText()
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+
+
+def test_notice_elides_long_text_and_recovers_it_when_resized(monkeypatch, desktop_window):
+    from wdo_monster import desktop
+
+    notice = desktop_window.notice
+    full_text = "Erro · " + "Conexão com o servidor indisponível. " * 4
+    notice.setText(full_text)
+    painter = Mock()
+    monkeypatch.setattr(desktop, "QStylePainter", Mock(return_value=painter))
+    notice.resize(220, 40)
+    notice.paintEvent(None)
+    preview = painter.drawControl.call_args.args[1].text
+    assert preview.endswith("…")
+    assert len(preview) < len(full_text)
+    assert notice.text() == full_text
+    notice.setText("Erro · Conecte uma conta demo.")
+    notice.resize(620, 40)
+    notice.paintEvent(None)
+    assert painter.drawControl.call_args.args[1].text == notice.text()
+
+
+@pytest.mark.parametrize("feedback", [False, True])
+def test_notices_expire_and_only_new_actions_restart_identical_messages(monkeypatch, desktop_window, feedback):
+    from PySide6.QtTest import QSignalSpy
+
+    window = desktop_window
+    monkeypatch.setattr(window.socket, "open", Mock())
+    notice = window.feedback if feedback else window.notice
+    assert notice.dismiss_timer.interval() == 4000
+    assert notice.dismiss_timer.isSingleShot()
+    notice.dismiss_timer.setInterval(1)
+    expired = QSignalSpy(notice.dismiss_timer.timeout)
+    window.set_notice("Mensagem temporária", "error", feedback=feedback)
+    assert not notice.isHidden()
+    assert notice.dismiss_timer.isActive()
+    assert expired.wait(500)
+    assert notice.isHidden()
+    assert not notice.dismiss_timer.isActive()
+    window.set_notice("Mensagem temporária", "error", feedback=feedback)
+    assert notice.isHidden() == (not feedback)
+    assert notice.dismiss_timer.isActive() == feedback
+    window.set_notice("Uma nova mensagem", "error", feedback=feedback)
+    assert not notice.isHidden()
+    assert notice.dismiss_timer.isActive()
+
+
+def test_state_polling_does_not_restart_notification_timer(monkeypatch, desktop_window):
+    window = desktop_window
+    timer = window.notice.dismiss_timer
+    start = Mock(wraps=timer.start)
+    monkeypatch.setattr(timer, "start", start)
+    state = dict(connected=False, running=False, catching_up=False, positions=[])
+    window.show_state(state)
+    window.show_state(state)
+    start.assert_called_once()
+    window.show_state(dict(state, error="Uma falha diferente"))
+    assert start.call_count == 2
+
+
+def test_syntax_highlighting_and_multiline_strings(desktop_window):
+    window = desktop_window
+    window.code.setPlainText('def on_bar():\n    """Descrição\n    # ainda é string\n    """\n    return 42 # comentário')
+    window.code_highlighter.rehighlight()
+    document = window.code.document()
+    assert document.firstBlock().layout().formats()[0].format.foreground().color().name() == "#c4b5fd"
+    string_block = document.findBlockByNumber(2)
+    assert string_block.userState() == 2
+    assert string_block.layout().formats()[0].format.foreground().color().name() == "#86efac"
+    assert document.findBlockByNumber(3).userState() == 0
+    colors = {f.format.foreground().color().name() for f in document.lastBlock().layout().formats()}
+    assert {"#c4b5fd", "#fdba74", "#929caf"} <= colors
+
+
+def test_maximized_window_keeps_native_controls(desktop_window):
+    from PySide6.QtCore import Qt
+
+    window = desktop_window
+    window.showMaximized()
+    assert window.isMaximized()
+    assert not window.isFullScreen()
+    assert window.windowFlags() & Qt.WindowType.WindowMinMaxButtonsHint
+    assert window.windowFlags() & Qt.WindowType.WindowCloseButtonHint
+    window.showNormal()
+    assert not window.isMaximized()
+
+
+@pytest.mark.parametrize("result", [0, -2147024809])
+def test_native_title_bar_uses_application_colors(monkeypatch, desktop_window, result):
+    import ctypes
+    from wdo_monster import desktop_style
+
+    attributes = {}
+
+    def set_attribute(handle, attribute, pointer, size):
+        assert handle == 0x123456789
+        assert size == 4
+        attributes[attribute] = ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint32)).contents.value
+        return result
+
+    native = Mock()
+    native.DwmSetWindowAttribute = Mock(side_effect=set_attribute)
+    monkeypatch.setattr(ctypes, "WinDLL", Mock(return_value=native), raising=False)
+    monkeypatch.setattr(desktop_style.sys, "platform", "win32")
+    monkeypatch.setattr(desktop_style, "QApplication", Mock(platformName=Mock(return_value="windows")))
+    monkeypatch.setattr(desktop_window, "winId", lambda: 0x123456789)
+    desktop_style.style_title_bar(desktop_window)
+    assert attributes == {20: 1, 34: 0x141110, 35: 0x141110, 36: 0xF0EAE8}
+
+
+def test_windows_app_identity_is_registered(monkeypatch):
+    import ctypes
+    from wdo_monster import desktop_style
+
+    shell = Mock()
+    monkeypatch.setattr(ctypes, "OleDLL", Mock(return_value=shell), raising=False)
+    monkeypatch.setattr(desktop_style.sys, "platform", "win32")
+    desktop_style.set_app_identity()
+    assert shell.SetCurrentProcessExplicitAppUserModelID.call_args.args[0].value == "WDOMonster.Desktop"
+
+
+@pytest.mark.parametrize("column, expected", [(0, [1, 2, 10]), (1, [10, 1, 2]), (2, [2, 10, 1])])
+def test_tables_sort_each_column_without_mixing_rows(desktop_window, column, expected):
+    from PySide6.QtCore import Qt
+
+    window = desktop_window
+    table = window.history
+    rows = [[10, "Alfa", "2.5"], [2, "Zeta", "-12"], [1, "Beta", "10"]]
+    window.fill_table(table, rows)
+    assert table.isSortingEnabled()
+    assert [int(table.item(i, 0).text()) for i in range(3)] == [10, 2, 1]
+    for order, ids in [(Qt.SortOrder.AscendingOrder, expected),
+                       (Qt.SortOrder.DescendingOrder, expected[::-1])]:
+        table.sortItems(column, order)
+        assert [int(table.item(i, 0).text()) for i in range(3)] == ids
+        window.fill_table(table, rows)
+        assert [int(table.item(i, 0).text()) for i in range(3)] == ids
+        for i in range(3):
+            actual = [table.item(i, j).text() for j in range(3)]
+            source = next(row for row in rows if str(row[0]) == actual[0])
+            assert actual == list(map(str, source))
+
+
+def test_table_refresh_keeps_selected_row_and_does_not_trigger_actions(desktop_window):
+    from PySide6.QtCore import Qt
+
+    window = desktop_window
+    table = window.history
+    window.fill_table(table, [[10, "Alfa", "2.5"], [2, "Zeta", "-12"]])
+    table.sortItems(0, Qt.SortOrder.AscendingOrder)
+    table.setCurrentCell(1, 1)
+    assert len(table.selectedIndexes()) == 3
+    changed = Mock()
+    table.itemSelectionChanged.connect(changed)
+    window.fill_table(table, [[1, "Beta", "0"], [10, "Alfa atualizada", "3"], [2, "Zeta", "-12"]])
+    assert table.item(table.currentRow(), 0).text() == "10"
+    assert table.item(table.currentRow(), 1).text() == "Alfa atualizada"
+    assert len(table.selectedIndexes()) == 3
+    changed.assert_not_called()
+
+
+def test_double_click_column_boundary_fits_content_and_keeps_width_on_refresh(desktop_window):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    window = desktop_window
+    table = window.history
+    rows = [["Data e horário completos de um evento de operação", "Evento", "Detalhes"]]
+    window.fill_table(table, rows)
+    window.tabs.setCurrentIndex(5)
+    window.show()
+    QApplication.processEvents()
+    header = table.horizontalHeader()
+    header.resizeSection(0, 100)
+    boundary = QPoint(header.sectionViewportPosition(0) + header.sectionSize(0) - 1, header.height() // 2)
+    QTest.mouseDClick(header.viewport(), Qt.MouseButton.LeftButton, pos=boundary)
+    assert table.columnWidth(0) > 100
+    width = table.columnWidth(0)
+    window.fill_table(table, rows)
+    assert table.columnWidth(0) == width
+
+
+@pytest.mark.parametrize("connected,running,blocked,tone", [
+    (False, False, False, "warning"), (True, False, False, "warning"),
+    (True, True, False, "success"), (True, False, True, "warning"),
+])
+def test_operation_indicators_show_state_and_risk(desktop_window, connected, running, blocked, tone):
+    window = desktop_window
+    window.show_state(dict(connected=connected, running=running, catching_up=False, positions=[],
+                           account=dict(login=123, equity="10000"), day=dict(e0="9500", blocked=blocked)))
+    assert window.operation_status.property("stateTone") == tone
+    assert window.operation_status.text() == ("Operação: aguardando conexão" if not connected
+                                             else "Operação: Operando" if running else "Operação: Entradas pausadas")
+    assert window.operation_fields["mt5"].text() == f"Status MT5: {'Conectado' if connected else 'Desconectado'}"
+    assert window.operation_fields["account"].text() == "Conta DEMO: 123"
+    assert window.operation_fields["capital"].text() == "Capital inicial do dia: R$ 9.500,00"
+    assert window.operation_fields["blocked"].property("stateTone") == ("error" if blocked else "success")
+
+
+@pytest.mark.parametrize("capital, expected", [(None, "—"), ("30000", "R$ 30.000,00"),
+                                               ("-1234.56", "R$ -1.234,56"), ("0", "R$ 0,00")])
+def test_operation_capital_format(desktop_window, capital, expected):
+    desktop_window.show_state(dict(connected=False, running=False, catching_up=False, positions=[],
+                                   day=dict(e0=capital)))
+    assert desktop_window.operation_fields["capital"].text() == f"Capital inicial do dia: {expected}"
+
+
+@pytest.mark.parametrize("equity, expected", [(1000000.0, "R$ 1.000.000,00"),
+                                              ("1000000.00", "R$ 1.000.000,00"),
+                                              ("-1234.56", "R$ -1.234,56"), (0, "R$ 0,00"), (None, "—")])
+def test_equity_is_displayed_in_brl(desktop_window, equity, expected):
+    desktop_window.show_state(dict(connected=True, running=False, catching_up=False, positions=[],
+                                   account=dict(login=123, equity=equity)))
+    assert desktop_window.metrics["equity"].text() == expected
 
 
 @pytest.mark.parametrize("saved_account", [None, 123])
@@ -75,18 +560,38 @@ def test_settings_use_mt5_account_without_typing(monkeypatch, saved_account, sta
         else:
             window.show_settings(settings)
             window.show_state(state)
-        assert window.account_id.isReadOnly()
-        assert window.account_id.text() == "456"
+        assert not hasattr(window, "account_id")
+        assert window.connected_account == 456
         window.calendar_confirm.setChecked(True)
         window.save_settings()
         assert request.call_args.args[:2] == ("PUT", "/settings")
         assert request.call_args.args[2]["confirmed_account"] == 456
         # Polling must keep the detected account even before settings are saved.
         window.show_state(state)
-        assert window.account_id.text() == "456"
+        assert window.connected_account == 456
     finally:
         window.close()
         app.quit()
+
+
+@pytest.mark.parametrize("saved_account", [None, 123])
+def test_settings_preserve_api_holidays_and_require_an_identified_account(desktop_window, saved_account):
+    from wdo_monster.models import Settings
+
+    window = desktop_window
+    window.request = Mock()
+    settings = Settings(confirmed_account=saved_account, holidays=["2026-12-25"]).model_dump(mode="json")
+    window.show_settings(settings)
+    window.calendar_confirm.setChecked(True)
+    window.save_settings()
+    if saved_account is None:
+        window.request.assert_not_called()
+        assert "Conecte o MT5" in window.feedback.text()
+    else:
+        assert window.request.call_args.args[:2] == ("PUT", "/settings")
+        payload = window.request.call_args.args[2]
+        assert payload["confirmed_account"] == saved_account
+        assert payload["holidays"] == ["2026-12-25"]
 
 
 @pytest.mark.parametrize("now_parts", [(2026, 10, 30, 18), (2027, 1, 1, 0)])
