@@ -2,7 +2,8 @@ import pytest
 
 from wdo_monster.db import strategy_hash, validate_code
 from wdo_monster.runner import Runner
-from wdo_monster.strategies import SEEDS, seed_code, seed_params
+from strategy_examples import SEEDS
+from wdo_monster.strategies import seed_code, seed_params
 
 
 def test_code_saved_validation_does_not_execute():

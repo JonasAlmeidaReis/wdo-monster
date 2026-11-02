@@ -26,7 +26,7 @@ wdo-monster = "wdo_monster.__main__:main"
 include = ["wdo_monster*"]
 
 [tool.setuptools.package-data]
-wdo_monster = ["migrations/*.sql", "assets/*.ttf", "assets/*.svg", "assets/*.png", "assets/*.ico", "assets/*OFL.txt"]
+wdo_monster = ["catalog.json", "migrations/*.sql", "assets/*.ttf", "assets/*.svg", "assets/*.png", "assets/*.ico", "assets/*OFL.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

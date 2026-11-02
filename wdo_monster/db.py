@@ -12,7 +12,6 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from .models import Settings, StrategyParams, Tick
-from .strategies import ALGORITHM_DESCRIPTIONS, SEEDS, seed_code, seed_params
 
 
 def jsonable(value):
@@ -118,23 +117,27 @@ class Store:
     def seed(self):
         with self.pool.connection() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(924002)")
-            for seed in SEEDS:
+            catalog = json.loads(files("wdo_monster").joinpath("catalog.json").read_text(encoding="utf-8"))
+            for seed in catalog:
                 exists = conn.execute(
-                    "SELECT 1 FROM strategies WHERE origin='seed' AND name=%s LIMIT 1",
-                    (seed[0],),
+                    "SELECT 1 FROM strategies WHERE name=%s LIMIT 1",
+                    (seed["name"],),
                 ).fetchone()
                 if exists:
                     continue
-                params = seed_params(seed).model_dump(mode="json")
-                code = seed_code(seed)
+                params = StrategyParams.model_validate(seed["params"]).model_dump(mode="json")
+                code = seed["code"]
+                validate_code(code)
+                if strategy_hash(code, params) != seed["hash"]:
+                    raise ValueError("Hash inválido no catálogo inicial")
                 conn.execute(
                     """INSERT INTO strategies
                     (family,version,name,description,code,params,hash,origin,status,approved_at)
                     VALUES (%s,1,%s,%s,%s,%s,%s,'seed','approved',now())""",
                     (
                         uuid4(),
-                        seed[0],
-                        ALGORITHM_DESCRIPTIONS[seed[1]],
+                        seed["name"],
+                        seed["description"],
                         code,
                         jb(params),
                         strategy_hash(code, params),
@@ -212,12 +215,14 @@ class Store:
             (contract.symbol, jb(contract.model_dump(mode="json"))),
         )
 
-    def ingest(self, symbol, ticks, checkpoint):
+    def ingest(self, symbol, ticks, checkpoint=None):
         if not ticks:
-            self.query(
-                "INSERT INTO checkpoints VALUES (%s,%s) ON CONFLICT(symbol) DO UPDATE SET time_msc=%s",
-                (symbol, checkpoint, checkpoint),
-            )
+            if checkpoint is not None:
+                self.query(
+                    """INSERT INTO checkpoints VALUES (%s,%s) ON CONFLICT(symbol)
+                    DO UPDATE SET time_msc=GREATEST(checkpoints.time_msc,EXCLUDED.time_msc)""",
+                    (symbol, checkpoint),
+                )
             return
         counters = Counter()
         months = set()
@@ -256,11 +261,12 @@ class Store:
                 cur.executemany(
                     "INSERT INTO ticks VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING", rows
                 )
-            conn.execute(
-                """INSERT INTO checkpoints VALUES (%s,%s) ON CONFLICT(symbol)
-                         DO UPDATE SET time_msc=GREATEST(checkpoints.time_msc,EXCLUDED.time_msc)""",
-                (symbol, checkpoint),
-            )
+            if checkpoint is not None:
+                conn.execute(
+                    """INSERT INTO checkpoints VALUES (%s,%s) ON CONFLICT(symbol)
+                             DO UPDATE SET time_msc=GREATEST(checkpoints.time_msc,EXCLUDED.time_msc)""",
+                    (symbol, checkpoint),
+                )
 
     def iter_ticks(self, symbol, start, end):
         with self.pool.connection() as conn:

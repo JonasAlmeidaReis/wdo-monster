@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from PySide6.QtCore import QDateTime, QSize, QTimer, QUrl, Qt
+from PySide6.QtCore import QDateTime, QEvent, QItemSelectionModel, QSize, QTimer, QUrl, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWebSockets import QWebSocket
@@ -100,8 +100,20 @@ class NoticeButton(QPushButton):
         dialog.open()
 
 
+class Table(QTableWidget):
+    def selectionCommand(self, index, event=None):
+        if (event is not None and event.type() == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.LeftButton
+                and self.selectionModel().isRowSelected(index.row(), index.parent())):
+            return QItemSelectionModel.SelectionFlag.Deselect | QItemSelectionModel.SelectionFlag.Rows
+        return super().selectionCommand(index, event)
+
+
 class TableItem(QTableWidgetItem):
     def sort_key(self):
+        value = self.data(Qt.ItemDataRole.UserRole)
+        if value is not None:
+            return 0, value
         try:
             number = Decimal(self.text())
             if number.is_finite():
@@ -238,10 +250,15 @@ class Window(QMainWindow):
                 self.contract_cap.value(), self.stop_atr.value(), self.target_r.value())
 
     def update_action_buttons(self):
-        self.strategy_backtest_button.setEnabled(bool(self.selected(self.strategy_table)))
+        selected = bool(self.selected(self.strategy_table))
+        self.strategy_backtest_button.setEnabled(selected)
+        for widget in (self.name, self.description, self.timeframe, self.risk, self.daily,
+                       self.contract_cap, self.stop_atr, self.target_r, self.code):
+            widget.setEnabled(selected)
         self.expert_backtest_button.setEnabled(bool(self.selected(self.expert_table)))
         self.save_strategy_button.setEnabled(
-            self.strategy_values() != self.strategy_baseline and self.save_strategy_button not in self.busy_buttons
+            selected and self.strategy_values() != self.strategy_baseline
+            and self.save_strategy_button not in self.busy_buttons
         )
         row = self.selected(self.expert_table)
         reviewable = bool(row and row["status"] not in ("approved", "rejected"))
@@ -270,7 +287,8 @@ class Window(QMainWindow):
             button.setEnabled(False)
             self.update_action_buttons()
             self.set_notice(f"{button.text()}: enviando solicitação…", feedback=True)
-        self.pending_requests += 1
+        if not quiet:
+            self.pending_requests += 1
         self.animate_loading()
         request = QNetworkRequest(QUrl(self.base + path))
         request.setRawHeader(b"Authorization", ("Bearer " + self.token).encode())
@@ -286,7 +304,8 @@ class Window(QMainWindow):
                 data = json.loads(raw) if raw else {}
             except ValueError:
                 data = {"detail": raw}
-            self.pending_requests -= 1
+            if not quiet:
+                self.pending_requests -= 1
             try:
                 if reply.error() != QNetworkReply.NetworkError.NoError:
                     detail = data.get("detail") if isinstance(data, dict) else None
@@ -375,7 +394,7 @@ class Window(QMainWindow):
 
     def table(self, headers, layout, title):
         content = self.card(layout, title)
-        table = QTableWidget(0, len(headers))
+        table = Table(0, len(headers))
         table.setHorizontalHeaderLabels(headers)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -403,7 +422,7 @@ class Window(QMainWindow):
 
     def fill_table(self, table, rows):
         selected = table.item(table.currentRow(), 0)
-        selected_id = selected.text() if selected else None
+        selected_id = selected.text() if selected and table.selectionModel().hasSelection() else None
         blocked = table.blockSignals(True)
         sorting = table.isSortingEnabled()
         table.setSortingEnabled(False)
@@ -577,11 +596,43 @@ class Window(QMainWindow):
         actions.addStretch()
         self.bt_table = self.table(["ID", "Estratégia", "Status", "Resultado", "Drawdown", "Erro"], layout,
                                    "Execuções de backtest")
+        self.bt_table.setMaximumHeight(180)
         self.bt_table.itemSelectionChanged.connect(self.select_backtest)
-        self.bt_report = QPlainTextEdit()
-        self.bt_report.setReadOnly(True)
-        self.bt_report.setMinimumHeight(220)
-        self.card(panels, "Relatório da simulação").addWidget(self.bt_report)
+        report = self.card(panels, "Relatório da simulação")
+        self.bt_report = QLabel("Selecione uma execução para ver os resultados.")
+        self.bt_report.setTextFormat(Qt.TextFormat.PlainText)
+        self.bt_report.setWordWrap(True)
+        report.addWidget(self.bt_report)
+        grid = QGridLayout()
+        report.addLayout(grid)
+        self.bt_metrics = {}
+        for i, (key, title) in enumerate([
+            ("profit", "Resultado sem taxas"), ("final_capital", "Capital final"),
+            ("max_drawdown", "Drawdown máximo"), ("trades", "Operações"),
+            ("win_rate", "Taxa de acerto"), ("expectancy", "Expectativa por operação"),
+        ]):
+            row, column = divmod(i, 2)
+            grid.addWidget(QLabel(title), row * 2, column)
+            value = QLabel("—")
+            value.setObjectName("metric")
+            grid.addWidget(value, row * 2 + 1, column)
+            self.bt_metrics[key] = value
+        self.bt_details = QLabel()
+        self.bt_details.setObjectName("muted")
+        self.bt_details.setTextFormat(Qt.TextFormat.PlainText)
+        self.bt_details.setWordWrap(True)
+        report.addWidget(self.bt_details)
+        self.bt_trades = self.table(
+            ["Nº", "Entrada (São Paulo)", "Saída (São Paulo)", "Direção", "Contratos", "Preço entrada",
+             "Stop", "Alvo", "Preço saída", "Resultado sem taxas", "Motivo da saída", "Amostra"],
+            layout, "Operações da simulação",
+        )
+        self.bt_trades.setMinimumHeight(260)
+        for column in (1, 2, 9, 10):
+            self.bt_trades.setColumnWidth(column, 190)
+        self.bt_segments = self.table(["Amostra", "Operações", "Resultado sem taxas"], layout,
+                                      "Desenvolvimento e validação")
+        self.bt_segments.setFixedHeight(150)
 
     def _expert_tab(self):
         _, layout = self.page("Expert")
@@ -798,6 +849,8 @@ class Window(QMainWindow):
         if index >= 0:
             self.bt_strategy.setCurrentIndex(index)
         self.select_expert()
+        if not self.selected(self.strategy_table):
+            self.select_strategy()
 
     def selected(self, table):
         row = table.currentRow()
@@ -809,9 +862,9 @@ class Window(QMainWindow):
     def select_strategy(self):
         self.update_action_buttons()
         row = self.selected(self.strategy_table)
+        self.loaded_strategy = row
         if not row:
             return
-        self.loaded_strategy = row
         self.name.setText(row["name"])
         self.description.setText(row["description"])
         self.code.setPlainText(row["code"])
@@ -830,7 +883,8 @@ class Window(QMainWindow):
 
     def save_version(self):
         snapshot = self.strategy_values()
-        if snapshot == self.strategy_baseline or self.save_strategy_button in self.busy_buttons:
+        if (self.loaded_strategy is None or snapshot == self.strategy_baseline
+                or self.save_strategy_button in self.busy_buttons):
             return
         parent = self.loaded_strategy
         params = dict(parent["params"]) if parent else {"algorithm": "custom"}
@@ -923,23 +977,30 @@ class Window(QMainWindow):
 
     def select_backtest(self):
         row = self.bt_table.currentRow()
-        if row >= 0 and self.bt_table.item(row, 0):
+        if row >= 0 and self.bt_table.selectionModel().hasSelection() and self.bt_table.item(row, 0):
             self.request("GET", "/backtests/" + self.bt_table.item(row, 0).text(), callback=self.show_report)
 
     def show_report(self, data):
+        for value in self.bt_metrics.values():
+            value.setText("—")
+            value.setStyleSheet("")
+        self.bt_details.clear()
+        self.fill_table(self.bt_trades, [])
+        self.fill_table(self.bt_segments, [])
         if data["status"] != "completed":
-            self.bt_report.setPlainText(
-                f"Status: {data['status']}\n{data.get('error') or 'Aguarde a execução.'}"
-            )
+            status = {"queued": "Na fila", "running": "Em execução", "failed": "Falhou"}.get(
+                data["status"], data["status"])
+            self.bt_report.setText(f"{status} · {data.get('error') or 'Aguarde a execução.'}")
             return
         r = data["result"]
+        self.bt_report.setText("Simulação concluída" if r["trades"] else "Simulação concluída · Nenhuma operação no período.")
+        for key, value in self.bt_metrics.items():
+            value.setText(str(len(r["trades"])) if key == "trades" else
+                          f"{r[key]:.1%}".replace(".", ",") if key == "win_rate" else brl(r[key]))
+            if key in ("profit", "expectancy"):
+                profit = Decimal(str(r[key]))
+                value.setStyleSheet(f"color: {'#86efac' if profit > 0 else '#fda4af' if profit < 0 else '#e8eaf0'};")
         lines = [
-            f"Resultado sem taxas: {r['profit']}",
-            f"Capital final: {r['final_capital']}",
-            f"Drawdown máximo: {r['max_drawdown']}",
-            f"Operações: {len(r['trades'])}",
-            f"Acerto: {r['win_rate']:.1%}",
-            f"Expectativa por operação: {r['expectancy']}",
             f"Tempo em posição: {r['exposure_seconds']:.0f}s",
             f"Ticks: {r['tick_count']}",
             f"Slippage: {r['slippage_ticks']} ticks",
@@ -948,19 +1009,44 @@ class Window(QMainWindow):
             f"Qualidade: {r['quality']['invalid_quotes']} cotações inválidas; "
             f"{r['quality']['gaps_over_60s']} intervalos maiores que 60s; "
             f"{r['quality']['rejected_volume']} entradas sem volume informado suficiente.",
-            "",
-            "Desenvolvimento: " + str(r["segments"]["development"]),
-            "Validação: " + str(r["segments"]["validation"]),
-            "",
-            "Operações",
+            f"Sinais: {r['quality'].get('signals', 'não registrado')}; "
+            f"recusados por orçamento: {r['quality'].get('rejected_budget', 'não registrado')}; "
+            f"por spread: {r['quality'].get('rejected_spread', 'não registrado')}.",
         ]
-        for trade in r["trades"]:
-            lines.append(
-                f"{trade['entry_time']} → {trade['exit_time']} | {trade['side']} "
-                f"{trade['volume']} contrato(s) | {trade['entry']} → {trade['exit']} | "
-                f"Resultado {trade['profit']} | {trade['reason']}"
-            )
-        self.bt_report.setPlainText("\n".join(lines))
+        self.bt_details.setText("\n".join(lines))
+        segments = {"development": "Desenvolvimento", "validation": "Validação", "boundary": "Cruza a divisão"}
+        self.fill_table(self.bt_segments, [
+            [label, r["segments"][key]["trades"], brl(r["segments"][key]["profit"])]
+            for key, label in segments.items() if key in r["segments"]
+        ])
+        reasons = {"stop": "Stop", "target": "Alvo", "session_end": "Fim da sessão",
+                   "global_limit": "Limite global", "strategy_limit": "Limite da estratégia"}
+        rows = []
+        for i, trade in enumerate(r["trades"], 1):
+            rows.append([
+                i, *[datetime.fromisoformat(trade[key]).astimezone(SP).strftime("%d/%m/%Y %H:%M:%S")
+                     for key in ("entry_time", "exit_time")],
+                {"buy": "Compra", "sell": "Venda"}.get(trade["side"], trade["side"]), trade["volume"],
+                *[str(trade[key]).replace(".", ",") for key in ("entry", "stop", "target", "exit")],
+                brl(trade["profit"]), reasons.get(trade["reason"], trade["reason"]),
+                segments.get(trade.get("segment"), "—"),
+            ])
+        sorting = self.bt_trades.isSortingEnabled()
+        self.bt_trades.setSortingEnabled(False)
+        self.fill_table(self.bt_trades, rows)
+        for row, trade in enumerate(r["trades"]):
+            for column, key in [(1, "entry_time"), (2, "exit_time"), (4, "volume"), (5, "entry"),
+                                (6, "stop"), (7, "target"), (8, "exit"), (9, "profit")]:
+                item = self.bt_trades.item(row, column)
+                number = (datetime.fromisoformat(trade[key]).timestamp() if column in (1, 2)
+                          else Decimal(str(trade[key])))
+                item.setData(Qt.ItemDataRole.UserRole, number)
+                if column >= 4:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            profit = Decimal(str(trade["profit"]))
+            self.bt_trades.item(row, 9).setForeground(QColor(
+                "#86efac" if profit > 0 else "#fda4af" if profit < 0 else "#e8eaf0"))
+        self.bt_trades.setSortingEnabled(sorting)
 
     def select_expert(self):
         row = self.selected(self.expert_table)

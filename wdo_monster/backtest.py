@@ -17,6 +17,7 @@ def replay(
     trades, days = [], {}
     previous_tick = None
     count, invalid, gaps, eligible, rejected_volume = 0, 0, 0, 0, 0
+    signals, rejected_budget, rejected_spread = 0, 0, 0
     pending = None
     split = request.start + (request.end - request.start) * (1 - request.validation_fraction)
 
@@ -28,6 +29,10 @@ def replay(
         profit = (exit_price - position["entry"]) * sign * position["volume"] * contract.point_value
         balance += profit
         day_pnl += profit
+        # Trades spanning the split belong to neither independent sample.
+        segment = "validation" if datetime.fromisoformat(position["entry_time"]) >= split else "development"
+        if segment == "development" and tick.dt >= split:
+            segment = "boundary"
         trades.append(
             dict(
                 **position,
@@ -35,7 +40,7 @@ def replay(
                 profit=profit,
                 reason=reason,
                 exit_time=tick.dt.isoformat(),
-                segment="validation" if tick.dt >= split else "development",
+                segment=segment,
             )
         )
         position = None
@@ -52,7 +57,6 @@ def replay(
                 day, e0, day_pnl = dt.date(), balance, D(0)
                 global_block, strategy_block, pending = False, False, None
                 days[day.isoformat()] = str(e0)
-                runner.set_state({})
             session = settings.session(day)
             closed_bar = bars.push(tick)
             valid = tick.bid > 0 and tick.ask >= tick.bid
@@ -107,11 +111,16 @@ def replay(
                             runner.filled(signal.side, day)
                         elif volume:
                             rejected_volume += 1
+                        else:
+                            rejected_budget += 1
+                    else:
+                        rejected_spread += 1
                     pending = None
             if closed_bar and not position and in_window and not global_block and not strategy_block:
                 eligible += 1
                 signal = runner.evaluate(dict(bars=bars.closed, equity=str(balance), day=day.isoformat()))
                 if signal.side != "none":
+                    signals += 1
                     pending = (signal, tick.time_msc)
             equity = balance
             if position:
@@ -131,7 +140,7 @@ def replay(
         raise ValueError("Sem dados suficientes: confira calendário, período e aquecimento dos indicadores")
     profits = [t["profit"] for t in trades]
     segments = {}
-    for label in ("development", "validation"):
+    for label in ("development", "validation", "boundary"):
         part = [t["profit"] for t in trades if t["segment"] == label]
         segments[label] = dict(trades=len(part), profit=str(sum(part, D(0))))
     return dict(
@@ -152,6 +161,9 @@ def replay(
             invalid_quotes=invalid,
             gaps_over_60s=gaps,
             rejected_volume=rejected_volume,
+            signals=signals,
+            rejected_budget=rejected_budget,
+            rejected_spread=rejected_spread,
             coverage="Feed MT5; não representa fila ou todos os eventos da bolsa",
         ),
         segments=segments,

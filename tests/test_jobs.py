@@ -1,11 +1,14 @@
 from types import SimpleNamespace
+from datetime import datetime, timedelta
+from unittest.mock import Mock
 from uuid import uuid4
 
 import toon_format
 
 from wdo_monster.jobs import Jobs
-from wdo_monster.models import Proposal
-from wdo_monster.strategies import SEEDS, seed_code, seed_params
+from wdo_monster.models import SP, Proposal, Tick
+from strategy_examples import SEEDS
+from wdo_monster.strategies import seed_code, seed_params
 
 
 def test_expert_persists_pending_without_automatically_backtesting(monkeypatch):
@@ -88,3 +91,15 @@ def test_switch_refuses_id_outside_approved_catalog(monkeypatch):
     job._ai(uuid4(), "switch", "gpt-6-luna", "market: test")
     assert "unsafe_switch" not in calls
     assert "status='failed'" in calls[0]
+
+
+def test_historical_collection_never_advances_live_checkpoint():
+    start = datetime(2026, 10, 30, 9, tzinfo=SP)
+    tick = Tick(time_msc=int(start.timestamp() * 1000), bid=5000, ask=5001)
+    jobs = object.__new__(Jobs)
+    jobs.store = Mock()
+    jobs.core = SimpleNamespace(broker=Mock())
+    jobs.core.broker.ticks.side_effect = [[tick], []]
+    jobs._collect("job", SimpleNamespace(symbol="WDOZ26", start=start, end=start + timedelta(minutes=2)))
+    assert [call.args for call in jobs.store.ingest.call_args_list] == [("WDOZ26", [tick]), ("WDOZ26", [])]
+    assert "status='completed'" in jobs.store.query.call_args.args[0]

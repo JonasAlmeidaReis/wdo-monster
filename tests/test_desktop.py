@@ -74,6 +74,53 @@ def desktop_window():
     app.quit()
 
 
+def test_backtest_report_shows_metrics_trades_and_sorts_formatted_values(desktop_window):
+    from PySide6.QtCore import Qt
+
+    window = desktop_window
+    trades = [dict(entry_time=f"2026-10-{day}T09:00:00-03:00",
+                   exit_time=f"2026-10-{day}T09:05:00-03:00", side=side, volume="1",
+                   entry="5000.5", exit="5010", stop="4990", target="5020",
+                   profit=profit, reason=reason, segment=segment)
+              for day, side, profit, reason, segment in [
+                  (31, "buy", "1000", "target", "development"),
+                  (30, "sell", "-20", "stop", "validation"),
+                  (29, "buy", "0", "session_end", "boundary"),
+              ]]
+    result = dict(profit="980", final_capital="10980", max_drawdown="20", trades=trades,
+                  win_rate=1 / 3, expectancy="326.67", exposure_seconds=900, tick_count=1000,
+                  slippage_ticks="1", quality=dict(invalid_quotes=0, gaps_over_60s=1, rejected_volume=2),
+                  segments={key: dict(trades=1, profit=profit) for key, profit in
+                            [("development", "1000"), ("validation", "-20"), ("boundary", "0")]})
+    window.show_report(dict(status="completed", result=result))
+    assert window.bt_metrics["profit"].text() == "R$ 980,00"
+    assert window.bt_metrics["win_rate"].text() == "33,3%"
+    assert window.bt_metrics["trades"].text() == "3"
+    assert window.bt_trades.item(0, 1).text() == "31/10/2026 09:00:00"
+    assert window.bt_trades.item(0, 3).text() == "Compra"
+    assert window.bt_trades.item(0, 5).text() == "5000,5"
+    assert window.bt_trades.item(1, 10).text() == "Stop"
+    assert window.bt_trades.item(0, 9).foreground().color().name() == "#86efac"
+    assert window.bt_trades.item(1, 9).foreground().color().name() == "#fda4af"
+    assert window.bt_segments.rowCount() == 3
+    assert "Taxas e corretagem não consideradas" in window.bt_details.text()
+    window.bt_trades.sortItems(9, Qt.SortOrder.AscendingOrder)
+    assert [window.bt_trades.item(i, 0).text() for i in range(3)] == ["2", "3", "1"]
+    window.show_report(dict(status="completed", result=result))
+    assert window.bt_trades.item(0, 9).text() == "R$ -20,00"
+    assert window.bt_trades.item(0, 9).foreground().color().name() == "#fda4af"
+    window.bt_trades.sortItems(1, Qt.SortOrder.AscendingOrder)
+    assert window.bt_trades.item(0, 0).text() == "3"
+    window.show_report(dict(status="completed", result=dict(result, trades=[])))
+    assert window.bt_trades.rowCount() == 0
+    assert "Nenhuma operação" in window.bt_report.text()
+    window.show_report(dict(status="failed", error="Sem dados suficientes"))
+    assert "Sem dados suficientes" in window.bt_report.text()
+    assert window.bt_metrics["profit"].text() == "—"
+    assert window.bt_segments.rowCount() == 0
+    assert window.bt_details.text() == ""
+
+
 def network_reply(window, data, failed=False):
     import json
     from PySide6.QtCore import QObject, Signal
@@ -277,6 +324,39 @@ def test_job_button_stays_busy_until_job_finishes(desktop_window, path, status):
     assert window.feedback.property("tone") == ("error" if status == "failed" else "success")
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_quiet_request_does_not_show_progress(desktop_window, failed):
+    window = desktop_window
+    callback = Mock()
+    reply = network_reply(window, {}, failed=failed)
+    window.request("GET", "/state", callback=callback, quiet=True)
+    assert window.progress.isHidden()
+    reply.finished.emit()
+    assert window.progress.isHidden()
+    assert window.pending_requests == 0
+    if failed:
+        assert window.notice.property("tone") == "error"
+        callback.assert_not_called()
+    else:
+        callback.assert_called_once_with({})
+
+
+@pytest.mark.parametrize("quiet_finishes_first", [False, True])
+def test_polling_does_not_change_manual_request_progress(desktop_window, quiet_finishes_first):
+    window = desktop_window
+    manual_reply = network_reply(window, {})
+    window.request("GET", "/symbols")
+    quiet_reply = network_reply(window, {})
+    window.request("GET", "/state", quiet=True)
+    assert not window.progress.isHidden()
+    first, last = (quiet_reply, manual_reply) if quiet_finishes_first else (manual_reply, quiet_reply)
+    first.finished.emit()
+    assert window.progress.isHidden() == (not quiet_finishes_first)
+    last.finished.emit()
+    assert window.progress.isHidden()
+    assert window.pending_requests == 0
+
+
 def test_request_failure_restores_button_and_preserves_error_on_state_refresh(desktop_window):
     from PySide6.QtWidgets import QPushButton
 
@@ -478,6 +558,62 @@ def test_table_refresh_keeps_selected_row_and_does_not_trigger_actions(desktop_w
     assert table.item(table.currentRow(), 1).text() == "Alfa atualizada"
     assert len(table.selectedIndexes()) == 3
     changed.assert_not_called()
+
+
+def test_all_tables_toggle_row_selection_and_keep_it_cleared_on_refresh(desktop_window):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QTableWidget
+
+    window = desktop_window
+    window.show()
+    for table in window.findChildren(QTableWidget):
+        for page in range(window.tabs.count()):
+            if window.tabs.widget(page).isAncestorOf(table):
+                window.tabs.setCurrentIndex(page)
+                break
+        rows = [[row + 1] + ["Teste"] * (table.columnCount() - 1) for row in range(2)]
+        window.fill_table(table, rows)
+        table.scrollToTop()
+        QApplication.processEvents()
+        for row, column, selected in [(0, 0, True), (0, 1, False), (1, 0, True), (0, 0, True), (0, 0, False)]:
+            requests = window.network.sendCustomRequest.call_count
+            QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton,
+                            pos=table.visualItemRect(table.item(row, column)).center())
+            assert table.selectionModel().hasSelection() == selected
+            if selected:
+                assert {index.row() for index in table.selectedIndexes()} == {row}
+                assert len(table.selectedIndexes()) == table.columnCount()
+            else:
+                assert window.network.sendCustomRequest.call_count == requests
+        window.fill_table(table, rows)
+        assert not table.selectionModel().hasSelection()
+
+
+def test_strategy_editor_requires_selection_and_locks_after_deselection(desktop_window, strategy_row):
+    window = desktop_window
+    inputs = (window.name, window.description, window.timeframe, window.risk, window.daily,
+              window.contract_cap, window.stop_atr, window.target_r, window.code)
+    assert all(not widget.isEnabled() for widget in inputs)
+    window.show_strategies([strategy_row])
+    window.strategy_table.selectRow(0)
+    assert all(widget.isEnabled() for widget in inputs)
+    window.risk.setValue(window.risk.value() + 0.1)
+    assert window.save_strategy_button.isEnabled()
+    window.strategy_table.clearSelection()
+    assert all(not widget.isEnabled() for widget in inputs)
+    assert not window.save_strategy_button.isEnabled()
+    assert window.loaded_strategy is None
+    window.save_version()
+    window.network.sendCustomRequest.assert_not_called()
+    window.show_strategies([dict(strategy_row, status="approved")])
+    assert not window.strategy_table.selectionModel().hasSelection()
+    assert all(not widget.isEnabled() for widget in inputs)
+    window.strategy_table.selectRow(0)
+    assert all(widget.isEnabled() for widget in inputs)
+    window.show_strategies([])
+    assert all(not widget.isEnabled() for widget in inputs)
+    assert window.loaded_strategy is None
 
 
 def test_double_click_column_boundary_fits_content_and_keeps_width_on_refresh(desktop_window):

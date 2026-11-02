@@ -5,9 +5,9 @@ import threading
 import time
 from datetime import UTC, datetime, time as clock, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from .broker import MAGIC, rollover_due
+from .broker import MAGIC, OrderNotSent, rollover_due
 from .collector import Collector
 from .db import jb
 from .holidays import collect_holidays
@@ -39,19 +39,10 @@ class Core:
         self.latest_tick = None
         self.last_snapshot = 0
         self.emergency_uncertain = set()
+        self.emergency_since = datetime.now(UTC)
         self.global_latches = set()
-        journal = Path(".local/emergency.jsonl")
-        if journal.exists():
-            for line in journal.read_text(encoding="utf-8").splitlines():
-                record = json.loads(line)
-                if record.get("account") != self.settings.confirmed_account:
-                    continue
-                if record.get("kind") == "risk":
-                    self.global_latches.add(record["day"])
-                elif record.get("kind") == "resolved":
-                    self.emergency_uncertain.discard(record["comment"])
-                elif record.get("request"):
-                    self.emergency_uncertain.add(record["request"]["comment"])
+        self.journal_corrupt = False
+        self._restore_journal()
         for intent in store.query(
             "SELECT request FROM order_intents WHERE account=%s AND status IN ('prepared','sent','uncertain')",
             (self.settings.confirmed_account,),
@@ -61,6 +52,76 @@ class Core:
         row = store.one("SELECT value FROM app_config WHERE key='active_strategy'")
         if row and row["value"]:
             self.active = store.strategy(row["value"])
+
+    def _restore_journal(self):
+        path = Path(".local/emergency.jsonl")
+        if not path.exists():
+            return
+        raw = path.read_bytes()
+        valid, pending, rejected = [], {}, {}
+        damaged = False
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise ValueError("Registro do diário precisa ser um objeto")
+                if record.get("kind") == "journal_corrupt":
+                    self.journal_corrupt = True
+                elif record.get("account") == self.settings.confirmed_account:
+                    if record.get("kind") == "risk":
+                        self.global_latches.add(record["day"])
+                    elif record.get("kind") == "resolved":
+                        pending.pop(record["comment"], None)
+                    elif record.get("kind") == "rejected":
+                        if not isinstance(record["id"], str):
+                            raise ValueError("ID da ordem precisa ser uma string")
+                        intent_id = UUID(record["id"])
+                        result = record["result"]
+                        if not isinstance(result, dict):
+                            raise ValueError("Resultado da ordem precisa ser um objeto")
+                        pending.pop(record["comment"], None)
+                        rejected[intent_id] = result
+                    elif record.get("request"):
+                        at = datetime.fromisoformat(record["at"])
+                        if at.tzinfo is None:
+                            raise ValueError("Registro sem fuso horário")
+                        pending[record["request"]["comment"]] = at
+            except (ValueError, KeyError, TypeError, UnicodeError):
+                damaged = True
+                continue
+            valid.append(line)
+        self.emergency_uncertain.update(pending)
+        self.emergency_since = min(pending.values(), default=self.emergency_since)
+        if damaged:
+            quarantine = path.with_suffix(f".{uuid4().hex}.corrupt")
+            with quarantine.open("xb") as file:
+                file.write(raw)
+                file.flush()
+                os.fsync(file.fileno())
+            valid.append(json.dumps(dict(kind="journal_corrupt", quarantine=str(quarantine))).encode())
+            temporary = path.with_suffix(".tmp")
+            with temporary.open("wb") as file:
+                file.write(b"\n".join(valid) + b"\n")
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, path)
+            self.journal_corrupt = True
+        elif raw and not raw.endswith(b"\n"):
+            with path.open("ab") as file:
+                file.write(b"\n")
+                file.flush()
+                os.fsync(file.fileno())
+        if self.journal_corrupt:
+            self.error = "Diário de emergência corrompido; reconcilie a quarentena antes de liberar entradas"
+            log.error(self.error)
+        for intent_id, result in rejected.items():
+            self.store.query(
+                """UPDATE order_intents SET status='rejected',result=%s
+                WHERE id=%s AND account=%s AND status IN ('prepared','sent','uncertain')""",
+                (jb(result), intent_id, self.settings.confirmed_account),
+            )
 
     def start_thread(self):
         self.thread = threading.Thread(target=self._loop, name="wdo-core", daemon=True)
@@ -143,11 +204,14 @@ class Core:
             self.pending = None
 
     def enable(self):
+        if self.journal_corrupt:
+            raise ValueError("Diário de emergência corrompido; reconciliação manual necessária")
         self.configure(self.settings)
         with self.lock:
-            self.broker.guard(self.settings.confirmed_account)
+            now = datetime.now(SP)
+            account = self.broker.guard(self.settings.confirmed_account)
             self.store.lock_account(self.settings.confirmed_account)
-            if not self.settings.symbol or not self.settings.session(datetime.now(SP).date()):
+            if not self.settings.symbol or not self.settings.session(now.date()):
                 raise ValueError("Configure contrato e calendário válido para hoje")
             if self.emergency_uncertain or self.store.one(
                 """SELECT id FROM order_intents
@@ -159,9 +223,10 @@ class Core:
                 raise ValueError("Retome somente sem posições ou pendências")
             self.contract = self.broker.contract(self.settings.symbol)
             self.store.contract(self.contract)
-            self._ensure_day(datetime.now(SP), self.broker.account(), [])
+            self._ensure_day(now, account, [])
             if self.day["blocked"]:
                 raise ValueError("Limite global bloqueado até a próxima sessão")
+            self._sync(now, account)
             if self.active and self.runner is None:
                 self.runner = self._prepare_runner(self.active)
             self.running = True
@@ -182,10 +247,25 @@ class Core:
             )
             if row:
                 runner.set_state(row["value"])
+            self._restore_fills(runner, strategy, datetime.now(SP).date())
             return runner
         except BaseException:
             runner.close()
             raise
+
+    def _restore_fills(self, runner, strategy, day):
+        start = datetime.combine(day, clock(), SP)
+        rows = self.store.query(
+            """SELECT DISTINCT d.data->>'type' AS side FROM deals d
+            JOIN strategies s ON s.id=d.strategy_id
+            WHERE d.account=%s AND s.family=%s AND d.at >= %s AND d.at < %s
+            AND d.data->>'entry' IN ('0','2') AND d.data->>'type' IN ('0','1')""",
+            (self.settings.confirmed_account, strategy["family"], start, start + timedelta(days=1)),
+        )
+        flags = {day.isoformat() + ("buy" if row["side"] == "0" else "sell"): True for row in rows}
+        if any(not runner.state.get(key) for key in flags):
+            runner.set_state({**runner.state, **flags})
+            self.store.config(f"state_{strategy['family']}", runner.state)
 
     def switch(self, strategy_id, reason):
         with self.lock:
@@ -213,7 +293,7 @@ class Core:
                 )
                 return False
             self.pending = None
-            if candidate and self.active and candidate["id"] == self.active["id"]:
+            if candidate and self.active and candidate["id"] == self.active["id"] and self.runner:
                 self.audit(
                     "switch_decision",
                     dict(strategy_id=strategy_id, reason=reason, applied=True, rejected_reason=None),
@@ -269,11 +349,17 @@ class Core:
 
     def _sync(self, now, account):
         midnight = datetime.combine(now.date(), clock(), SP)
-        deals = self.broker.history(midnight - timedelta(days=7), now)
+        since = midnight - timedelta(days=7)
         intents = self.store.query(
-            "SELECT * FROM order_intents WHERE account=%s AND created_at >= %s",
-            (account["login"], midnight - timedelta(days=7)),
+            """SELECT * FROM order_intents WHERE account=%s AND
+            (created_at >= %s OR status IN ('prepared','sent','uncertain'))""",
+            (account["login"], since),
         )
+        unresolved = [i for i in intents if i["status"] in ("prepared", "sent", "uncertain")]
+        since = min([since] + [i["created_at"] for i in unresolved])
+        if self.emergency_uncertain:
+            since = min(since, self.emergency_since)
+        deals = self.broker.history(since, now)
         comment_map = {i["request"].get("comment"): i for i in intents}
         owners = {
             r["position_id"]: r["strategy_id"]
@@ -310,9 +396,10 @@ class Core:
                     jb(deal),
                 ),
             )
-        unresolved = [i for i in intents if i["status"] in ("prepared", "sent", "uncertain")]
+        if self.active and self.runner:
+            self._restore_fills(self.runner, self.active, now.date())
         if unresolved or self.emergency_uncertain:
-            orders = self.broker.history_orders(midnight - timedelta(days=7), now)
+            orders = self.broker.history_orders(since, now)
             for intent in unresolved:
                 matches = [o for o in orders if o.get("comment") == intent["request"].get("comment")]
                 match = next((o for o in matches if o["state"] in (2, 3, 4, 5, 6)), None)
@@ -351,12 +438,16 @@ class Core:
             self.journal("intent", request=request)
         try:
             result = self.broker.send(request, self.settings.confirmed_account)
+        except OrderNotSent as exc:
+            result = dict(retcode=10013, comment=str(exc), rejected_before_send=True)
         except Exception:
             self.emergency_uncertain.add(request["comment"])
             raise
         code = result["retcode"]
         status = (
-            "confirmed"
+            "rejected"
+            if result.get("rejected_before_send")
+            else "confirmed"
             if code in (10009, 10010)
             else "sent"
             if code == 10008
@@ -370,7 +461,9 @@ class Core:
             )
         except Exception:
             self.running = False
-            if status != "rejected":
+            if status == "rejected":
+                self.journal("rejected", id=str(intent_id), comment=request["comment"], result=result)
+            else:
                 self.emergency_uncertain.add(request["comment"])
             raise
         if status == "rejected":
@@ -401,6 +494,12 @@ class Core:
         except Exception:
             log.exception("Encerramento registrado no diário local; banco indisponível")
 
+    def _latch_global(self, day):
+        stamp = day.isoformat()
+        if stamp not in self.global_latches:
+            self.global_latches.add(stamp)
+            self.journal("risk", day=stamp)
+
     def _protect(self, now, account, owners, history):
         self._ensure_day(now, account, self.position_cache)
         e0, equity = self.day["e0"], D(str(account["equity"]))
@@ -414,8 +513,7 @@ class Core:
             raise ValueError("Movimentação de saldo detectada; reconciliação necessária")
         global_hit = equity <= e0 * (1 - self.settings.limits.daily_pct / 100)
         if global_hit and not self.day["blocked"]:
-            self.global_latches.add(now.date().isoformat())
-            self.journal("risk", day=now.date().isoformat())
+            self._latch_global(now.date())
             self.store.query(
                 "UPDATE trading_days SET blocked=true WHERE account=%s AND day=%s",
                 (account["login"], now.date()),
@@ -505,6 +603,7 @@ class Core:
 
     def _warmup(self, cursor):
         self.bars = {1: Bars(1), 5: Bars(5)}
+        starts = {}
         for period, bars in self.bars.items():
             boundary = cursor // bars.period * bars.period
             rows = self.store.query(
@@ -513,14 +612,21 @@ class Core:
                 (self.settings.symbol, period, boundary),
             )
             bars.closed = [row["data"] for row in reversed(rows)]
-        start = datetime.fromtimestamp((cursor // 300000 * 300000) / 1000, UTC)
+            starts[period] = bars.closed[-1]["time_msc"] + bars.period if bars.closed else 0
+        start = datetime.fromtimestamp(min(starts.values()) / 1000, UTC)
         end = datetime.fromtimestamp(cursor / 1000, UTC)
         for tick in self.store.iter_ticks(self.settings.symbol, start, end):
-            for bars in self.bars.values():
-                if tick.time_msc >= cursor // bars.period * bars.period:
-                    bars.push(tick)
+            for period, bars in self.bars.items():
+                if tick.time_msc >= starts[period] and bars.push(tick):
+                    bar = bars.closed[-1]
+                    self.store.query(
+                        "INSERT INTO candles VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                        (self.settings.symbol, period, bar["time_msc"], jb(bar)),
+                    )
 
     def _enter(self, signal, tick, params, now):
+        if self.journal_corrupt:
+            return
         account = self.broker.guard(self.settings.confirmed_account)
         if self.broker.positions() or self.broker.orders() or self.emergency_uncertain:
             return
@@ -624,12 +730,16 @@ class Core:
             self.bars = {1: Bars(1), 5: Bars(5)}
             self.pending = None
             self.audit("rollover", dict(symbol=self.settings.symbol))
-        if self.collector.symbol != self.settings.symbol:
-            self.collector.select(self.settings.symbol)
-            self._warmup(self.collector.cursor)
-        for tick in self.collector.step(int(now.timestamp() * 1000)):
-            self.latest_tick = tick
-            self._tick(tick)
+        try:
+            if self.collector.symbol != self.settings.symbol:
+                self.collector.select(self.settings.symbol)
+                self._warmup(self.collector.cursor)
+            for tick in self.collector.step(int(now.timestamp() * 1000)):
+                self.latest_tick = tick
+                self._tick(tick)
+        except Exception:
+            self.collector.symbol = None
+            raise
         if self.jobs:
             try:
                 self.jobs.schedule(now)
@@ -643,21 +753,31 @@ class Core:
                 with self.lock:
                     self.step()
             except Exception as exc:
-                self.running = False
-                self.pending = None
-                self.error = str(exc)
+                with self.lock:
+                    self.running = False
+                    self.pending = None
+                    if self.runner:
+                        self.runner.close()
+                        self.runner = None
+                    self.error = str(exc)
                 log.exception("CORE pausado")
                 # Server-side stops remain active; time/global exits also work during DB failure.
                 try:
                     if self.broker.connected and self.settings.confirmed_account:
                         account = self.broker.guard(self.settings.confirmed_account)
                         now = datetime.now(SP)
-                        if (
+                        session = self.settings.session(now.date())
+                        global_hit = (
                             self.day
                             and D(str(account["equity"]))
                             <= self.day["e0"] * (1 - self.settings.limits.daily_pct / 100)
-                        ) or now.time() >= clock(17):
-                            self._flatten("emergency")
+                        )
+                        if global_hit or not session or now.time() >= session[2]:
+                            try:
+                                if global_hit:
+                                    self._latch_global(now.date())
+                            finally:
+                                self._flatten("emergency")
                 except Exception:
                     log.exception("Não foi possível executar encerramento emergencial")
             self.stop_event.wait(0.25)
@@ -675,6 +795,7 @@ class Core:
                 orders=self.order_cache,
                 day=self.day,
                 catching_up=self.collector.catching_up,
+                journal_corrupt=self.journal_corrupt,
                 tick=self.latest_tick.model_dump(mode="json") if self.latest_tick else None,
             )
 

@@ -1,3 +1,5 @@
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -8,7 +10,17 @@ class Environment(BaseSettings):
     api_token: SecretStr
     openai_api_key: SecretStr = SecretStr("")
     mt5_path: str = "C:/Program Files/MetaTrader 5/terminal64.exe"
+    mt5_timezone: str = "UTC"
     port: int = Field(default=8765, ge=1024, le=65535)
+
+    @field_validator("mt5_timezone")
+    @classmethod
+    def timezone(cls, value):
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("Fuso horário MT5 inválido") from exc
+        return value
 
     @field_validator("api_token")
     @classmethod

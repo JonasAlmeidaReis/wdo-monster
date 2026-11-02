@@ -5,7 +5,8 @@ import pytest
 from wdo_monster.backtest import replay
 from wdo_monster.models import D, SP, BacktestRequest, Contract, Settings, Signal, Tick
 from wdo_monster.runner import Runner
-from wdo_monster.strategies import SEEDS, atr_adx, ema, seed_code, seed_params
+from strategy_examples import SEEDS
+from wdo_monster.strategies import atr_adx, ema, seed_code, seed_params
 
 
 def bars(values):

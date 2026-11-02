@@ -26,6 +26,7 @@ Crie um banco vazio `wdo_monster` no PostgreSQL, de preferência com um usuário
 | `WDO_API_TOKEN` | Token aleatório com pelo menos 24 caracteres |
 | `WDO_OPENAI_API_KEY` | Sua chave OpenAI; sem ela coleta e backtest funcionam, mas a IA não é executada |
 | `WDO_MT5_PATH` | Caminho completo do `terminal64.exe` |
+| `WDO_MT5_TIMEZONE` | Fuso dos timestamps do servidor MT5, padrão `UTC`; no servidor XP demo verificado, `America/Sao_Paulo` |
 | `WDO_PORT` | Porta local, padrão 8765 |
 
 Para gerar um token, execute `.venv/Scripts/python -c "import secrets; print(secrets.token_urlsafe(32))"`. Não compartilhe o `.env`, o token ou logs que contenham dados da conta.
@@ -48,7 +49,7 @@ A API fica restrita a `127.0.0.1`, usa Bearer token e não habilita CORS. Docume
 3. Em **Configurações**, a conta é preenchida automaticamente pelo MT5. Busque e selecione o contrato WDO da corretora, revise os limites e salve para confirmar as configurações.
 4. Os feriados nacionais são coletados automaticamente da [Brasil API](https://brasilapi.com.br/docs#tag/Feriados-Nacionais) ao salvar as configurações e iniciar a operação. Revise os horários das sessões especiais da B3, informe até quando o calendário foi revisado e confirme. O sistema não negocia além dessa validade. Fechamentos já cadastrados são preservados; a API de feriados nacionais não substitui o calendário específico da B3.
 5. Para pesquisar, escolha contrato/período na tela **Backtest** e use **Coletar histórico**. A coleta é assíncrona; o Histórico registra a conclusão ou falha.
-6. Execute o backtest das seis estratégias iniciais. Elas são cadastradas aprovadas, mas os parâmetros são hipóteses de demonstração, sem rentabilidade presumida.
+6. Execute o backtest das sete estratégias do catálogo inicial. Elas são cadastradas aprovadas.
 7. Use **Iniciar** quando desejar habilitar entradas. O SWITCH analisa no início diário e depois nas horas cheias; sem escolha válida, permanece sem entradas.
 
 Ao buscar contratos no MT5, a tela Backtest oferece os contratos vigentes e futuros e os vencidos no ano atual disponíveis no terminal. O seletor de operação mantém apenas contratos ainda não vencidos. O histórico disponível depende da corretora. Contratos vencidos podem ser coletados se o terminal ainda os fornecer. Cada vencimento tem dados e metadados próprios; símbolos contínuos sem vencimento não são aceitos.
@@ -69,22 +70,19 @@ Salvar a proposta não executa código nem inicia backtest. Aprovação exige um
 
 **Código executa localmente, com as permissões do usuário, já no backtest.** Os processos de trabalho evitam bloquear a interface/CORE e têm timeout de resposta, mas não são sandbox nem impedem acesso ao computador. Não instale dependências sugeridas pelo modelo automaticamente.
 
-### Seis estratégias iniciais
+### Sete estratégias do catálogo inicial
 
-Cada cadastro contém seu próprio `on_bar` e o código completo dos indicadores, incluídos no hash da versão.
 
-| Estratégia | Candle | Regra de entrada | Stop / alvo |
+| Estratégia | Candle | Risco por entrada / limite diário | Stop / alvo |
 |---|---|---|---|
-| Conservadora — tendência | M5 | Fechamento cruza a EMA20 a favor da relação EMA20/EMA50 | 1,5 ATR14 / 2R |
-| Moderada — reversão | M5 | Fechamento retorna para dentro das bandas de Bollinger (20 períodos, 2 desvios), com ADX14 < 20 | 1,5 ATR14 / 1,5R |
-| Moderada — rompimento | M5 | Fechamento supera a máxima ou mínima dos 20 candles anteriores, com ADX14 ≥ 20 | 1,5 ATR14 / 2R |
-| Agressiva — abertura | M1 | Fechamento rompe a faixa completa de 09:00 a 09:14; uma entrada executada por direção/dia | 1 ATR14 / 2R |
-| Agressiva — cruzamento | M1 | EMA9 cruza EMA21 e o fechamento confirma o lado da EMA50 | 1 ATR14 / 1,5R |
-| Muito agressiva — rompimento | M1 | Fechamento supera a máxima ou mínima dos 10 candles anteriores, sem filtro ADX | 1 ATR14 / 1,5R |
+| Conservadora — tendência | M5 | 2% / 2% | 1,25 ATR14 / 1,25R |
+| Moderada — reversão | M5 | 2% / 3% | 1,5 ATR14 / 1,5R |
+| Moderada — rompimento | M5 | 2% / 2% | 1,5 ATR14 / 2R |
+| Agressiva — abertura | M1 | 1,5% / 2% | 1 ATR14 / 2R |
+| Agressiva — cruzamento | M1 | 1,5% / 2% | 1,5 ATR14 / 1R |
+| Muito agressiva — rompimento | M5 | 2% / 2% | 1 ATR14 / 1,5R |
+| Rompimento seletivo M5 | M5 | 2% / 2% | 1,5 ATR14 / 2R |
 
-As regras são simétricas para compra/venda. As estratégias aguardam 60 candles de aquecimento, exceto a de abertura,
-que exige os 15 candles M1 consecutivos da faixa do próprio dia e calcula o ATR apenas com candles desse dia.
-R representa a distância do stop. Stops e alvos são ajustados aos limites do contrato pelo CORE.
 
 ### Contrato de estratégia
 
@@ -120,6 +118,8 @@ O patrimônio MT5 é utilizado como recebido. Débitos já efetivados pela corre
 
 Em falha de banco, novas entradas param. Encerramentos emergenciais usam um diário durável em `.local/emergency.jsonl`. Ordens incertas ficam bloqueadas até encontrar evidência no histórico do MT5; não há reenvio automático às cegas nem botão para apagar esse bloqueio. Guarde esse diário junto com o banco.
 
+Se o diário tiver registros corrompidos, o original é preservado em `.local/emergency.<id>.corrupt`. Guarde também esses arquivos no backup. O backend recupera os registros completos e mantém a gestão de posições, mas bloqueia novas entradas, inclusive após reiniciar. Reconcilie o arquivo preservado com o banco e o histórico MT5 antes de reparar os registros e remover o marcador `journal_corrupt` do diário; reinicie o backend após essa revisão.
+
 ## Backtest
 
 Usa ticks em ordem cronológica, bid/ask, slippage configurável (padrão um tick por execução), limites de risco e sessões. O volume informado no tick precisa comportar a entrada; não simula fila da bolsa. Não calcula taxas, corretagem ou tributos.
@@ -148,6 +148,8 @@ Sem essa variável, os testes de integração PostgreSQL são explicitamente pul
 ## Dados e manutenção
 
 As migrações são versionadas e executadas no início. Ticks são particionados por mês em UTC; não há expurgo automático. Faça backup do PostgreSQL com `pg_dump` e preserve `.local/emergency.jsonl`. Não restaure um backup antigo durante operação.
+
+A coleta histórica grava ticks sem alterar o checkpoint da coleta ao vivo. Backtests mantêm o estado da estratégia entre dias, assim como a operação.
 
 O backend é único por banco e o CORE é único por conta. Os trabalhos de pesquisa usam fila local limitada; não há Redis, Celery ou serviços distribuídos.
 

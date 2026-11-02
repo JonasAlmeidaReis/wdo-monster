@@ -85,3 +85,69 @@ def test_tick_query_covers_fractional_second_boundaries():
     broker = Broker("", SimpleNamespace(COPY_TICKS_ALL=1, copy_ticks_range=copy))
     assert [t.time_msc for t in broker.ticks("WDOZ26", 1001, 1999)] == [1001, 1999]
     assert requested == [(1, 2)]
+
+
+@pytest.mark.parametrize("zone,hour", [("UTC", 12), ("America/Sao_Paulo", 9)])
+def test_server_clock_is_converted_in_both_directions_without_losing_milliseconds(zone, hour):
+    from datetime import UTC, datetime
+
+    requested = []
+    raw = int(datetime(2026, 10, 1, hour, tzinfo=UTC).timestamp() * 1000) + 123
+    normalized = int(datetime(2026, 10, 1, 12, tzinfo=UTC).timestamp() * 1000) + 123
+    row = dict(time_msc=raw, bid=5000, ask=5001, last=5000, volume=1, volume_real=1, flags=8)
+
+    def copy(symbol, start, end, flags):
+        requested.append((start.hour, end.hour))
+        return [row, {**row, "time_msc": raw + 1}]
+
+    broker = Broker(
+        "",
+        SimpleNamespace(
+            COPY_TICKS_ALL=1, copy_ticks_range=copy, symbol_info_tick=lambda symbol: SimpleNamespace(**row)
+        ),
+        timezone=zone,
+    )
+    assert [t.time_msc for t in broker.ticks("WDOX26", normalized, normalized)] == [normalized]
+    assert broker.quote("WDOX26").time_msc == normalized
+    assert requested == [(hour, hour)]
+    assert broker._times({"time": raw // 1000, "time_msc": raw, "time_done": 0}) == {
+        "time": normalized // 1000,
+        "time_msc": normalized,
+        "time_done": 0,
+    }
+
+
+def test_history_query_uses_server_clock_and_returns_utc():
+    from datetime import UTC, datetime
+
+    requested = []
+    raw = int(datetime(2026, 10, 1, 9, tzinfo=UTC).timestamp())
+
+    def history(start, end):
+        requested.append((start.hour, end.hour))
+        return [SimpleNamespace(_asdict=lambda: {"time": raw, "time_msc": raw * 1000 + 999})]
+
+    broker = Broker(
+        "",
+        SimpleNamespace(history_deals_get=history, history_orders_get=history),
+        timezone="America/Sao_Paulo",
+    )
+    start = datetime(2026, 10, 1, 12, tzinfo=UTC)
+    for method in (broker.history, broker.history_orders):
+        result = method(start, start.replace(hour=13))[0]
+        assert result["time"] == int(start.timestamp())
+        assert result["time_msc"] == int(start.timestamp()) * 1000 + 999
+    assert requested == [(9, 10), (9, 10)]
+
+
+def test_server_time_conversion_crosses_midnight_and_preserves_unset_expiration():
+    from datetime import UTC, datetime
+
+    broker = Broker("", timezone="America/Sao_Paulo")
+    raw = int(datetime(2026, 10, 30, 22, 15, tzinfo=UTC).timestamp())
+    utc = datetime(2026, 10, 31, 1, 15, tzinfo=UTC)
+    assert broker._times({"expiration_time": raw, "time_expiration": 0}) == {
+        "expiration_time": int(utc.timestamp()),
+        "time_expiration": 0,
+    }
+    assert broker._server_time(utc) == datetime(2026, 10, 30, 22, 15, tzinfo=UTC)

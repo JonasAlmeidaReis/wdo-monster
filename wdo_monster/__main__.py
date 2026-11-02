@@ -22,7 +22,7 @@ def main():
         try:
             store.migrate()
             store.seed()
-            print("Banco atualizado; seis estratégias iniciais cadastradas.")
+            print("Banco atualizado; sete estratégias otimizadas do catálogo inicial cadastradas.")
         finally:
             store.close()
     else:

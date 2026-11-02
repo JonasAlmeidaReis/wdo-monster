@@ -1,6 +1,8 @@
 """Real PostgreSQL integration. Set WDO_TEST_DATABASE_URL to a disposable database."""
 
+import json
 import os
+from importlib.resources import files
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -16,7 +18,8 @@ from wdo_monster.api import create_app
 from wdo_monster.core import Core
 from wdo_monster.db import Store, jb, strategy_hash
 from wdo_monster.models import D, SP, Settings, Tick
-from wdo_monster.strategies import SEEDS, seed_code, seed_params
+from strategy_examples import SEEDS
+from wdo_monster.strategies import seed_code, seed_params
 
 
 @pytest.fixture
@@ -45,9 +48,15 @@ def test_migration_seed_idempotence_and_pending_never_executes(store):
     store.migrate()
     store.seed()
     store.seed()
-    assert len(store.query("SELECT id FROM strategies")) == 6
+    assert len(store.query("SELECT id FROM strategies")) == 7
     rows = store.query("SELECT * FROM strategies")
-    assert {r["code"] for r in rows} == {seed_code(seed) for seed in SEEDS}
+    catalog = json.loads(files("wdo_monster").joinpath("catalog.json").read_text(encoding="utf-8"))
+    assert len(catalog) == 7
+    expected = {s["name"]: s for s in catalog}
+    for row in rows:
+        assert {k: row[k] for k in expected[row["name"]]} == expected[row["name"]]
+        assert row["params"]["max_contracts"] == 1
+    assert store.query("SELECT id FROM backtests") == []
     assert all(r["version"] == 1 and r["status"] == "approved" and r["approved_at"] for r in rows)
     assert all(r["hash"] == strategy_hash(r["code"], r["params"]) for r in rows)
     row = add(store, "raise RuntimeError('not executed')\n" + seed_code(SEEDS[0]))
@@ -69,7 +78,29 @@ def test_seed_preserves_existing_code_and_parameters(store):
             approved=True,
         )
     store.seed()
-    assert len(store.query("SELECT id FROM strategies")) == 6
+    assert len(store.query("SELECT id FROM strategies")) == 7
+
+
+def test_seed_does_not_recreate_a_seed_replaced_by_a_manual_version(store):
+    store.seed()
+    original = store.one("SELECT * FROM strategies WHERE name=%s", (SEEDS[0][0],))
+    params = {**original["params"], "risk_pct": "2"}
+    replacement = store.add_strategy(
+        original["name"],
+        "Versão selecionada",
+        original["code"],
+        params,
+        parent_id=original["id"],
+        origin="manual",
+    )
+    store.query("DELETE FROM strategies WHERE id=%s", (original["id"],))
+    store.seed()
+    store.seed()
+    assert len(store.query("SELECT id FROM strategies")) == 7
+    remaining = store.one("SELECT * FROM strategies WHERE name=%s", (original["name"],))
+    assert remaining["id"] == replacement["id"]
+    assert remaining["origin"] == "manual" and remaining["status"] == "pending"
+    assert remaining["params"] == params
 
 
 def test_approval_requires_completed_backtest_of_same_hash(store):
@@ -102,6 +133,24 @@ def test_tick_ingestion_preserves_identical_rows_and_overlap(store):
     rows = list(store.iter_ticks("WDOZ26", tick.dt, tick.dt + timedelta(seconds=1)))
     assert len(rows) == 3
     assert store.one("SELECT time_msc FROM checkpoints")["time_msc"] == stamp
+
+
+def test_empty_ingestion_never_rewinds_live_checkpoint(store):
+    store.ingest("WDOZ26", [], 2000)
+    store.ingest("WDOZ26", [], 1000)
+    assert store.one("SELECT time_msc FROM checkpoints")["time_msc"] == 2000
+
+
+def test_historical_ticks_leave_live_checkpoint_unchanged(store):
+    stamp = int(datetime(2026, 10, 30, tzinfo=SP).timestamp() * 1000)
+    tick = Tick(time_msc=stamp, bid=5000, ask="5000.5", last=5000, flags=8)
+    store.ingest("WDOZ26", [tick])
+    assert store.one("SELECT time_msc FROM checkpoints") is None
+    store.ingest("WDOZ26", [], stamp - 1000)
+    store.ingest("WDOZ26", [tick])
+    store.ingest("WDOZ26", [])
+    assert store.one("SELECT time_msc FROM checkpoints")["time_msc"] == stamp - 1000
+    assert len(list(store.iter_ticks("WDOZ26", tick.dt, tick.dt + timedelta(seconds=1)))) == 1
 
 
 def test_global_and_family_blocks_survive_new_core(store):
@@ -159,7 +208,7 @@ def test_api_auth_pending_backtest_routes_and_review(store):
         headers = {"Authorization": "Bearer " + env.api_token.get_secret_value()}
         assert client.get("/health", headers=headers).json()["demo_only"]
         rows = client.get("/strategies", headers=headers).json()
-        assert len(rows) == 6
+        assert len(rows) == 7
         proposal = dict(
             name="Gerada",
             description="Teste manual",
@@ -206,8 +255,8 @@ def test_individual_limit_does_not_block_other_families(store, monkeypatch, tmp_
     core.active = first
     core._ensure_day(now, {"login": 123, "equity": 10000}, [])
     store.query(
-        "INSERT INTO deals(account,ticket,position_id,strategy_id,at,profit,data) VALUES (123,1,1,%s,%s,-75,'{}')",
-        (first["id"], now),
+        "INSERT INTO deals(account,ticket,position_id,strategy_id,at,profit,data) VALUES (123,1,1,%s,%s,%s,'{}')",
+        (first["id"], now, -D(first["params"]["daily_pct"]) * 100),
     )
     core._protect(now, {"login": 123, "equity": 9925}, {}, [])
     assert not core.day["blocked"]
@@ -224,6 +273,54 @@ def test_uncertain_intent_restored_on_restart(store):
     first._send({"comment": ""}, "entry")
     restored = Core(store, broker)
     assert restored.emergency_uncertain == first.emergency_uncertain
+
+
+def test_old_uncertain_intent_is_reconciled_after_restart(store, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    store.config("settings", Settings(confirmed_account=123).model_dump(mode="json"))
+    now = datetime.now(SP)
+    old = now - timedelta(days=20)
+    broker = SimpleNamespace(connected=False, send=lambda *args: {"retcode": 10012},
+                             history=lambda *args: [])
+    first = Core(store, broker)
+    first._send({}, "entry")
+    store.query("UPDATE order_intents SET created_at=%s", (old,))
+    comment = next(iter(first.emergency_uncertain))
+    broker.history_orders = lambda start, end: (
+        [dict(comment=comment, state=4)] if start <= old <= end else []
+    )
+    restored = Core(store, broker)
+    restored._sync(now, {"login": 123})
+    assert store.one("SELECT status FROM order_intents")["status"] == "confirmed"
+    assert not restored.emergency_uncertain
+
+
+def test_known_rejection_survives_database_update_failure(store, monkeypatch, tmp_path):
+    from wdo_monster.broker import OrderNotSent
+
+    monkeypatch.chdir(tmp_path)
+    store.config("settings", Settings(confirmed_account=123).model_dump(mode="json"))
+
+    def reject(*args):
+        raise OrderNotSent("Margem insuficiente")
+
+    broker = SimpleNamespace(connected=False, send=reject)
+    core = Core(store, broker)
+    query = store.query
+
+    def fail_update(statement, args=()):
+        if statement.startswith("UPDATE order_intents SET status=%s"):
+            raise RuntimeError("Banco indisponível")
+        return query(statement, args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "query", fail_update)
+        with pytest.raises(RuntimeError, match="Banco indisponível"):
+            core._send({}, "entry")
+    assert store.one("SELECT status FROM order_intents")["status"] == "prepared"
+    restored = Core(store, broker)
+    assert store.one("SELECT status FROM order_intents")["status"] == "rejected"
+    assert not restored.emergency_uncertain
 
 
 def test_pending_backtest_completes_through_jobs_and_can_be_approved(store, monkeypatch):
@@ -343,7 +440,7 @@ def test_partial_fill_is_recorded_once_and_owned_after_reconciliation(store, mon
     core._enter(
         Signal(side="buy", stop_distance=1, target_distance=2),
         tick,
-        StrategyParams.model_validate(strategy["params"]),
+        StrategyParams.model_validate({**strategy["params"], "max_contracts": 2}),
         now,
     )
     assert len(sent) == 1
@@ -366,7 +463,7 @@ def test_partial_fill_is_recorded_once_and_owned_after_reconciliation(store, mon
     core._enter(
         Signal(side="buy", stop_distance=1, target_distance=2),
         tick,
-        StrategyParams.model_validate(strategy["params"]),
+        StrategyParams.model_validate({**strategy["params"], "max_contracts": 2}),
         now,
     )
     assert len(sent) == 1
@@ -391,6 +488,69 @@ def test_warmup_uses_closed_candles_and_rebuilds_only_current_bar(store):
     assert core.bars[1].current["close"] == 9999
 
 
+def test_warmup_repairs_candles_when_only_ticks_and_checkpoint_were_committed(store):
+    from wdo_monster.market import Bars
+
+    start = datetime(2026, 10, 30, 9, tzinfo=SP)
+    stamp = int(start.timestamp() * 1000)
+    data = [Tick(time_msc=stamp + minutes * 60000, bid=5000, ask=5001, last=5000, flags=8, volume=2)
+            for minutes in (0, 1, 5, 6)]
+    store.ingest("WDOZ26", data, data[-1].time_msc)
+    core = Core(store, SimpleNamespace())
+    core.settings.symbol = "WDOZ26"
+    for _ in range(2):
+        core._warmup(data[-1].time_msc + 1)
+        for period in (1, 5):
+            expected = Bars(period)
+            for tick in data:
+                expected.push(tick)
+            saved = store.query("SELECT data FROM candles WHERE timeframe=%s ORDER BY time_msc", (period,))
+            assert [row["data"] for row in saved] == expected.closed == core.bars[period].closed
+            assert core.bars[period].current == expected.current
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_reconciled_entry_restores_daily_flags_from_deals(store, monkeypatch, tmp_path, restart, side):
+    monkeypatch.chdir(tmp_path)
+    store.config("settings", Settings(confirmed_account=123).model_dump(mode="json"))
+    strategy = add(store, """def on_bar(context, state, params):
+    if state.get(context['day'] + 'buy') or state.get(context['day'] + 'sell'):
+        return {'side': 'none'}
+    return {'side': 'buy', 'stop_distance': 1, 'target_distance': 2}
+""")
+    store.config(f"state_{strategy['family']}", {"saved": 7})
+    now = datetime.now(SP)
+    deals = []
+    broker = SimpleNamespace(connected=False, send=lambda *args: {"retcode": 10009 if restart else 10012},
+                             history=lambda *args: deals, history_orders=lambda *args: [])
+    core = Core(store, broker)
+    core.active = strategy
+    core.runner = core._prepare_runner(strategy)
+    assert core.runner.evaluate({"day": now.date().isoformat()}).side == "buy"
+    try:
+        core._send({"type": 0 if side == "buy" else 1}, "entry", strategy["id"])
+        comment = store.one("SELECT request FROM order_intents")["request"]["comment"]
+        deal = dict(ticket=1, position_id=99, order=1, type=0 if side == "buy" else 1,
+                    entry=0, profit=0, time_msc=int(now.timestamp() * 1000), comment=comment)
+        deals.extend([deal, {**deal, "ticket": 2, "type": 1 - deal["type"], "entry": 1}])
+        if restart:
+            core.runner.close()
+            core = Core(store, broker)
+            core.active = strategy
+        core._sync(now, {"login": 123})
+        if restart:
+            core.runner = core._prepare_runner(strategy)
+        assert core.runner.state == {"saved": 7, now.date().isoformat() + side: True}
+        assert core.runner.evaluate({"day": now.date().isoformat()}).side == "none"
+        assert store.one("SELECT value FROM app_config WHERE key=%s",
+                         (f"state_{strategy['family']}",))["value"] == core.runner.state
+        assert not core.emergency_uncertain
+    finally:
+        if core.runner:
+            core.runner.close()
+
+
 def test_switch_persistence_failure_preserves_old_code_and_strategy(store, monkeypatch):
     store.seed()
     first, second = store.query("SELECT * FROM strategies ORDER BY id LIMIT 2")
@@ -412,3 +572,13 @@ def test_switch_persistence_failure_preserves_old_code_and_strategy(store, monke
     assert core.active["id"] == first["id"]
     assert core.runner is old
     assert closed == ["new"]
+
+
+def test_invalid_catalog_hash_rolls_back_initialization(store, monkeypatch, tmp_path):
+    catalog = json.loads(files("wdo_monster").joinpath("catalog.json").read_text(encoding="utf-8"))
+    catalog[-1]["hash"] = "invalid"
+    (tmp_path / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+    monkeypatch.setattr("wdo_monster.db.files", lambda package: tmp_path)
+    with pytest.raises(ValueError, match="Hash"):
+        store.seed()
+    assert store.query("SELECT id FROM strategies") == []

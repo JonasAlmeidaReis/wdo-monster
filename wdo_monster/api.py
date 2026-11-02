@@ -22,7 +22,7 @@ def create_app(env, store=None, broker=None):
         store.lock_instance()
         store.migrate()
         store.seed()
-        broker = broker or Broker(env.mt5_path)
+        broker = broker or Broker(env.mt5_path, timezone=env.mt5_timezone)
         core = Core(store, broker)
         jobs = Jobs(store, core, env.openai_api_key.get_secret_value())
         core.jobs = jobs

@@ -82,6 +82,7 @@ def make_core():
     core.broker = Mock(connected=False)
     core.running = False
     core.emergency_uncertain = set()
+    core.journal_corrupt = False
     return core
 
 

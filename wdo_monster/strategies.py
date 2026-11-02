@@ -160,17 +160,83 @@ def channel10(context, state, params):
     return atr_signal(side, atr_adx(bars)[0], params)
 
 
-ALGORITHMS = {f.__name__: f for f in (trend, bands, channel20, opening, cross, channel10)}
+def compression(context, state, params):
+    """M5: a directional, high-volume close breaks a compressed six-bar range."""
+    bars = context["bars"]
+    if not bars:
+        return {"side": "none"}
+    current = datetime.fromtimestamp(bars[-1]["time_msc"] / 1000, SP)
+    day = current.date().isoformat()
+    minute = current.hour * 60 + current.minute + params["timeframe"]
+    if day != context["day"] or not 10 * 60 <= minute < 15 * 60 + 30:
+        return {"side": "none"}
+    today = [b for b in bars if datetime.fromtimestamp(b["time_msc"] / 1000, SP).date() == current.date()]
+    if len(today) < 31:
+        return {"side": "none"}
+    previous, bar = today[:-1], today[-1]
+    window = previous[-6:]
+    stamps = [b["time_msc"] for b in window] + [bar["time_msc"]]
+    if any(b - a != params["timeframe"] * 60_000 for a, b in zip(stamps, stamps[1:])):
+        return {"side": "none"}
+    atr = atr_adx(previous)[0]
+    high, low = max(b["high"] for b in window), min(b["low"] for b in window)
+    width = bar["high"] - bar["low"]
+    average_volume = sum(b["volume"] for b in previous[-20:]) / 20
+    if (
+        atr <= 0
+        or high - low > 2 * atr
+        or width <= 0
+        or width > 2.5 * atr
+        or abs(bar["close"] - bar["open"]) < width * 0.5
+        or average_volume <= 0
+        or bar["volume"] < average_volume * 1.25
+    ):
+        return {"side": "none"}
+    slow = ema([b["close"] for b in today], 50)
+    side = "none"
+    if bar["close"] > high and bar["close"] > bar["open"] and slow[-1] > slow[-4]:
+        side = "buy"
+    elif bar["close"] < low and bar["close"] < bar["open"] and slow[-1] < slow[-4]:
+        side = "sell"
+    if state.get(day + side):
+        return {"side": "none"}
+    return atr_signal(side, atr, params)
 
-ALGORITHM_DESCRIPTIONS = {
-    "trend": "M5: retorno do fechamento pela EMA20 a favor da EMA20/50; stop 1,5 ATR14 e alvo 2R.",
-    "bands": "M5: retorno às bandas de Bollinger (20, 2) com ADX14 < 20; stop 1,5 ATR14 e alvo 1,5R.",
-    "channel20": "M5: fechamento rompe os 20 candles anteriores com ADX14 >= 20; stop 1,5 ATR14 e alvo 2R.",
-    "opening": "M1: rompe a faixa completa 09:00–09:14, uma entrada executada por lado/dia; stop ATR14 e alvo 2R.",
-    "cross": "M1: cruzamento EMA9/21 com fechamento confirmado pela EMA50; stop ATR14 e alvo 1,5R.",
-    "channel10": "M1: fechamento rompe os 10 candles anteriores, sem filtro ADX; stop ATR14 e alvo 1,5R.",
+
+def confirmed_channel(context, state, params):
+    """M5: ADX-filtered 20-bar breakout with volume/body confirmation and a daily side cap."""
+    bars = context["bars"]
+    if len(bars) < 60:
+        return {"side": "none"}
+    current = datetime.fromtimestamp(bars[-1]["time_msc"] / 1000, SP)
+    day = current.date().isoformat()
+    minute = current.hour * 60 + current.minute + params["timeframe"]
+    if day != context["day"] or not 10 * 60 <= minute < 16 * 60:
+        return {"side": "none"}
+    signal = channel20(context, state, params)
+    if signal["side"] == "none" or state.get(day + signal["side"]):
+        return {"side": "none"}
+    bar = bars[-1]
+    width = bar["high"] - bar["low"]
+    average_volume = sum(b["volume"] for b in bars[-21:-1]) / 20
+    if (
+        width <= 0
+        or abs(bar["close"] - bar["open"]) < width * 0.5
+        or average_volume <= 0
+        or bar["volume"] < average_volume
+    ):
+        return {"side": "none"}
+    if (signal["side"] == "buy" and bar["close"] <= bar["open"]) or (
+        signal["side"] == "sell" and bar["close"] >= bar["open"]
+    ):
+        return {"side": "none"}
+    return signal
+
+
+ALGORITHMS = {
+    f.__name__: f
+    for f in (trend, bands, channel20, opening, cross, channel10, compression, confirmed_channel)
 }
-
 
 def seed_code(seed):
     """Snapshot the algorithm and indicators so the version hash binds all its logic."""
@@ -180,19 +246,10 @@ def seed_code(seed):
         "from statistics import pstdev\nfrom zoneinfo import ZoneInfo\n\n"
         'SP = ZoneInfo("America/Sao_Paulo")\n\n'
     )
-    helpers = "\n\n".join(inspect.getsource(f) for f in (ema, atr_adx, atr_signal))
+    functions = (ema, atr_adx, atr_signal) + ((channel20,) if seed[1] == "confirmed_channel" else ())
+    helpers = "\n\n".join(inspect.getsource(f) for f in functions)
     callback = inspect.getsource(algorithm).replace(f"def {algorithm.__name__}(", "def on_bar(", 1)
     return imports + helpers + "\n\n" + callback
-
-
-SEEDS = [
-    ("Conservadora — tendência", "trend", 5, "0.15", "0.75", 1, "1.5", "2"),
-    ("Moderada — reversão", "bands", 5, "0.25", "1", 1, "1.5", "1.5"),
-    ("Moderada — rompimento", "channel20", 5, "0.35", "1.25", 2, "1.5", "2"),
-    ("Agressiva — abertura", "opening", 1, "0.50", "1.50", 2, "1", "2"),
-    ("Agressiva — cruzamento", "cross", 1, "0.65", "2", 3, "1", "1.5"),
-    ("Muito agressiva — rompimento", "channel10", 1, "0.90", "2.50", 4, "1", "1.5"),
-]
 
 
 def seed_params(seed):

@@ -81,3 +81,58 @@ def test_missing_data_fails_instead_of_approving_empty_replay():
     _, request, contract, settings, strategy = setup()
     with pytest.raises(ValueError, match="suficientes"):
         replay([], strategy, request, contract, settings)
+
+
+def test_zero_profit_explains_insufficient_budget():
+    start, request, contract, settings, strategy = setup()
+    request.capital = D(100)
+    result = replay(ticks(start, [(0, 5000), (60, 5000), (61, 5000)]), strategy, request, contract, settings)
+    assert result["profit"] == 0
+    assert result["quality"]["signals"] == 1
+    assert result["quality"]["rejected_budget"] == 1
+
+
+def test_spread_rejection_is_reported():
+    start, request, contract, settings, strategy = setup()
+    data = ticks(start, [(0, 5000), (60, 5000), (61, 5000)])
+    data[-1].ask = D(5002)
+    result = replay(data, strategy, request, contract, settings)
+    assert result["trades"] == []
+    assert result["quality"]["rejected_spread"] == 1
+
+
+@pytest.mark.parametrize("side,exit_bid,profit", [("buy", 5003, 15), ("sell", 4996, 25)])
+def test_both_sides_pay_spread_and_slippage(side, exit_bid, profit):
+    start, request, contract, settings, strategy = setup()
+    strategy["code"] = CODE.replace("'buy'", repr(side))
+    request.slippage_ticks = D(1)
+    data = ticks(start, [(0, 5000), (60, 5000), (61, 5000), (62, exit_bid)])
+    result = replay(data, strategy, request, contract, settings)
+    assert result["profit"] == D(profit)
+    trade = result["trades"][0]
+    sign = 1 if side == "buy" else -1
+    assert trade["profit"] == (trade["exit"] - trade["entry"]) * sign * contract.point_value
+
+
+def test_trade_spanning_split_does_not_contaminate_either_sample():
+    start, request, contract, settings, strategy = setup()
+    request.end = start + timedelta(seconds=100)
+    request.validation_fraction = 0.3
+    result = replay(
+        ticks(start, [(0, 5000), (60, 5000), (61, 5000), (80, 5002)]), strategy, request, contract, settings
+    )
+    assert result["segments"]["development"]["trades"] == 0
+    assert result["segments"]["boundary"]["trades"] == 1
+    assert D(result["segments"]["boundary"]["profit"]) == 15
+    assert result["segments"]["validation"]["trades"] == 0
+
+
+def test_strategy_state_survives_day_change():
+    start, request, contract, settings, strategy = setup()
+    start -= timedelta(days=1)
+    request.start, request.end = start, start + timedelta(days=2)
+    data = ticks(start, [(0, 5000), (60, 5000), (61, 5000), (62, 5002)])
+    data += ticks(start + timedelta(days=1), [(0, 5000), (60, 5000), (61, 5000), (62, 5002)])
+    result = replay(data, strategy, request, contract, settings)
+    assert len(result["trades"]) == 1
+    assert len(result["daily_capital"]) == 2

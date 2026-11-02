@@ -1,17 +1,50 @@
 from datetime import UTC, datetime, timedelta
 from threading import RLock
+from zoneinfo import ZoneInfo
 
 from .models import D, SP, Contract, Tick
 
 MAGIC = 870013
 
 
+class OrderNotSent(ValueError):
+    """The request never reached order_send."""
+
+
 class Broker:
-    def __init__(self, path, module=None):
+    def __init__(self, path, module=None, timezone="UTC"):
         self.path = path
         self.mt5 = module
+        self.timezone = ZoneInfo(timezone)
         self.lock = RLock()
         self.connected = False
+
+    def _server_time(self, dt):
+        return dt.astimezone(self.timezone).replace(tzinfo=UTC)
+
+    def _utc_time(self, value, scale):
+        if not value:
+            return value
+        seconds, remainder = divmod(value, scale)
+        wall = datetime.fromtimestamp(seconds, UTC).replace(tzinfo=self.timezone)
+        return int(wall.timestamp()) * scale + remainder
+
+    def _times(self, row):
+        for key in (
+            "time",
+            "time_msc",
+            "time_update",
+            "time_update_msc",
+            "time_setup",
+            "time_setup_msc",
+            "time_done",
+            "time_done_msc",
+            "time_expiration",
+            "expiration_time",
+        ):
+            if key in row:
+                row[key] = self._utc_time(row[key], 1000 if key.endswith("_msc") else 1)
+        return row
 
     def call(self, name, *args, **kwargs):
         with self.lock:
@@ -49,16 +82,22 @@ class Broker:
         return account
 
     def positions(self):
-        return [p._asdict() for p in self.call("positions_get")]
+        return [self._times(p._asdict()) for p in self.call("positions_get")]
 
     def orders(self):
-        return [o._asdict() for o in self.call("orders_get")]
+        return [self._times(o._asdict()) for o in self.call("orders_get")]
 
     def history(self, start, end):
-        return [d._asdict() for d in self.call("history_deals_get", start, end)]
+        return [
+            self._times(d._asdict())
+            for d in self.call("history_deals_get", self._server_time(start), self._server_time(end))
+        ]
 
     def history_orders(self, start, end):
-        return [d._asdict() for d in self.call("history_orders_get", start, end)]
+        return [
+            self._times(d._asdict())
+            for d in self.call("history_orders_get", self._server_time(start), self._server_time(end))
+        ]
 
     def contract(self, symbol, tradable=True):
         info = self.call("symbol_info", symbol)
@@ -66,7 +105,11 @@ class Broker:
             tradable and info.trade_mode == self.mt5.SYMBOL_TRADE_MODE_DISABLED
         ):
             raise ValueError("Selecione um contrato WDO negociável")
-        expiration = datetime.fromtimestamp(info.expiration_time, UTC) if info.expiration_time else None
+        expiration = (
+            datetime.fromtimestamp(self._utc_time(info.expiration_time, 1), UTC)
+            if info.expiration_time
+            else None
+        )
         if not expiration:
             raise ValueError("Contrato precisa de vencimento explícito; símbolo contínuo não é aceito")
         if not self.call("symbol_select", symbol, True):
@@ -83,12 +126,12 @@ class Broker:
         )
 
     def symbols(self):
-        return [s._asdict() for s in self.call("symbols_get", group="WDO*") if s.expiration_time]
+        return [self._times(s._asdict()) for s in self.call("symbols_get", group="WDO*") if s.expiration_time]
 
     def quote(self, symbol):
         t = self.call("symbol_info_tick", symbol)
         return Tick(
-            time_msc=t.time_msc,
+            time_msc=self._utc_time(t.time_msc, 1000),
             bid=str(t.bid),
             ask=str(t.ask),
             last=str(t.last),
@@ -101,13 +144,13 @@ class Broker:
         rows = self.call(
             "copy_ticks_range",
             symbol,
-            datetime.fromtimestamp(start_msc // 1000, UTC),
-            datetime.fromtimestamp((end_msc + 999) // 1000, UTC),
+            self._server_time(datetime.fromtimestamp(start_msc // 1000, UTC)),
+            self._server_time(datetime.fromtimestamp((end_msc + 999) // 1000, UTC)),
             self.mt5.COPY_TICKS_ALL,
         )
         return [
             Tick(
-                time_msc=int(r["time_msc"]),
+                time_msc=stamp,
                 bid=str(r["bid"]),
                 ask=str(r["ask"]),
                 last=str(r["last"]),
@@ -116,7 +159,7 @@ class Broker:
                 flags=int(r["flags"]),
             )
             for r in rows
-            if start_msc <= int(r["time_msc"]) <= end_msc
+            if start_msc <= (stamp := self._utc_time(int(r["time_msc"]), 1000)) <= end_msc
         ]
 
     def filling(self, symbol):
@@ -165,18 +208,21 @@ class Broker:
     def send(self, request, account):
         # Repeat this guard immediately before every broker mutation, including closes.
         with self.lock:
-            info = self.guard(account)
-            if request["action"] == self.mt5.TRADE_ACTION_DEAL and "position" not in request:
-                margin = self.call(
-                    "order_calc_margin",
-                    request["type"],
-                    request["symbol"],
-                    request["volume"],
-                    request["price"],
-                )
-                if D(str(margin)) > D(str(info["margin_free"])):
-                    raise ValueError("Margem insuficiente")
-            check = self.call("order_check", request)
+            try:
+                info = self.guard(account)
+                if request["action"] == self.mt5.TRADE_ACTION_DEAL and "position" not in request:
+                    margin = self.call(
+                        "order_calc_margin",
+                        request["type"],
+                        request["symbol"],
+                        request["volume"],
+                        request["price"],
+                    )
+                    if D(str(margin)) > D(str(info["margin_free"])):
+                        raise ValueError("Margem insuficiente")
+                check = self.call("order_check", request)
+            except Exception as exc:
+                raise OrderNotSent(str(exc)) from exc
             if check.retcode != 0:
                 return dict(check._asdict(), rejected_before_send=True)
             result = self.mt5.order_send(request)

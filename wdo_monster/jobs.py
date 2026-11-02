@@ -126,7 +126,7 @@ class Jobs:
             while cursor < end:
                 stop = min(cursor + 60_000, end)
                 rows = self.core.broker.ticks(request.symbol, cursor, stop - 1)
-                self.store.ingest(request.symbol, rows, stop - 1)
+                self.store.ingest(request.symbol, rows)
                 count += len(rows)
                 empty += not bool(rows)
                 cursor = stop
