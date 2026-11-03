@@ -79,8 +79,8 @@ Salvar a proposta não executa código nem inicia backtest. Aprovação exige um
 | Moderada — reversão | M5 | 2% / 3% | 1,5 ATR14 / 1,5R |
 | Moderada — rompimento | M5 | 2% / 2% | 1,5 ATR14 / 2R |
 | Agressiva — abertura | M1 | 1,5% / 2% | 1 ATR14 / 2R |
-| Agressiva — cruzamento | M1 | 1,5% / 2% | 1,5 ATR14 / 1R |
-| Muito agressiva — rompimento | M5 | 2% / 2% | 1 ATR14 / 1,5R |
+| Agressiva — cruzamento | M1 | 1,5% / 2% | 1 ATR14 / 1R |
+| Muito agressiva — rompimento | M1 | 2% / 2% | 1 ATR14 / 1,5R |
 | Rompimento seletivo M5 | M5 | 2% / 2% | 1,5 ATR14 / 2R |
 
 
