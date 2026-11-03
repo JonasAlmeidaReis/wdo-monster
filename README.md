@@ -44,17 +44,19 @@ A API fica restrita a `127.0.0.1`, usa Bearer token e não habilita CORS. Docume
 
 ## Primeiro uso
 
-1. Entre na **conta demo dedicada** no MT5. Habilite negociação algorítmica e negociação pela API Python nas opções do terminal.
-2. Abra **Operação → Conectar MT5**. A conexão não envia ordens.
-3. Em **Configurações**, a conta é preenchida automaticamente pelo MT5. Busque e selecione o contrato WDO da corretora, revise os limites e salve para confirmar as configurações.
-4. Os feriados nacionais são coletados automaticamente da [Brasil API](https://brasilapi.com.br/docs#tag/Feriados-Nacionais) ao salvar as configurações e iniciar a operação. Revise os horários das sessões especiais da B3, informe até quando o calendário foi revisado e confirme. O sistema não negocia além dessa validade. Fechamentos já cadastrados são preservados; a API de feriados nacionais não substitui o calendário específico da B3.
-5. Para pesquisar, escolha contrato/período na tela **Backtest** e use **Coletar histórico**. A coleta é assíncrona; o Histórico registra a conclusão ou falha.
-6. Execute o backtest das sete estratégias do catálogo inicial. Elas são cadastradas aprovadas.
-7. Use **Iniciar** quando desejar habilitar entradas. O SWITCH analisa no início diário e depois nas horas cheias; sem escolha válida, permanece sem entradas.
+Em um banco novo, a preparação inicial começa automaticamente ao abrir o backend. O MT5 precisa estar aberto na conta demo. Na tela **Operação**, acompanhe as etapas:
 
-Ao buscar contratos no MT5, a tela Backtest oferece os contratos vigentes e futuros e os vencidos no ano atual disponíveis no terminal. O seletor de operação mantém apenas contratos ainda não vencidos. O histórico disponível depende da corretora. Contratos vencidos podem ser coletados se o terminal ainda os fornecer. Cada vencimento tem dados e metadados próprios; símbolos contínuos sem vencimento não são aceitos.
+1. Conexão e escolha automática do contrato WDO vigente mais próximo e do último vencido.
+2. Coleta do último mês de negociação do vencido.
+3. Coleta do mês operacional do vigente, do início do mês anterior ao vencimento até agora, em blocos de até 30 dias, reaproveitados na retomada.
+4. Sete backtests das versões originais aprovadas, com **capital inicial de R$ 1.000 em cada simulação**, slippage de um tick e validação de 30%.
+5. Formação dos candles históricos M1/M5 do vigente e conclusão.
 
-Os backtests coletam também os feriados dos anos do período solicitado. A consulta à Brasil API exige internet; se falhar ou retornar dados inválidos, as configurações não são salvas, a operação não é iniciada e o backtest registra a falha, conforme a ação solicitada.
+As mensagens permanecem visíveis e também são registradas em **Histórico**. Em falhas, **Retomar preparação inicial** reaproveita coletas e backtests concluídos. Após reiniciar o backend, preparações incompletas são retomadas automaticamente. Histórico ausente ou vazio é informado como falha.
+
+A preparação não chama a IA, não habilita ordens e não marca o calendário operacional como revisado. Os backtests usam o calendário nacional coletado e as sessões padrão/cadastradas; revise sessões especiais para interpretar esses resultados. Ao concluir, revise calendário e limites em **Configurações** antes de usar **Iniciar**. Instalações já configuradas não executam essa preparação automaticamente.
+
+Na preparação inicial, as consultas ao MT5 usam blocos de até uma hora; a coleta histórica manual mantém blocos de um minuto. `empty_intervals` conta blocos sem ticks, e `interval_seconds` informa sua duração. O contrato vigente pode ter um histórico extenso, e a corretora pode já ter removido o vencido. Nesses casos, a interface informa a etapa e o impedimento.
 
 ## Fluxo do EXPERT
 
@@ -108,7 +110,7 @@ Use biblioteca padrão, `numpy` ou indicadores de `wdo_monster.strategies`. O pr
 - Perda diária global padrão: 5% de `E0`, considerando patrimônio atual e resultado em aberto. A interface permite reduzir esse percentual, sem ultrapassar 5%.
 - Cada estratégia tem risco por entrada, perda diária e máximo de contratos; o global sempre prevalece.
 - Limite global: cancela ordens do robô, tenta zerar posições do robô e bloqueia o dia. Limite individual bloqueia a família da estratégia.
-- Depósitos, saques, alterações externas e posições inesperadas pausam entradas para reconciliação. Não use operações manuais ou outros robôs nesta conta.
+- Depósitos, saques, alterações externas e posições inesperadas bloqueiam novas entradas para reconciliação, preservando a habilitação do motor. Não use operações manuais ou outros robôs nesta conta.
 - Reiniciar ou editar limites não remove bloqueio diário. Ampliações exigem pausa e ausência de exposição.
 - O dimensionamento usa tick size/value e volume do contrato fornecidos pelo MT5. Orçamento inferior a um contrato resulta em nenhuma ordem.
 

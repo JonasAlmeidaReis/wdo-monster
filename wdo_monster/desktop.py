@@ -497,8 +497,19 @@ class Window(QMainWindow):
             details.addWidget(value)
             self.operation_fields[key] = value
         self.operation_status = QLabel("Operação: aguardando conexão")
+        self.operation_status.setWordWrap(True)
         self.operation_status.setObjectName("operationValue")
         details.addWidget(self.operation_status)
+        self.setup_status = QLabel()
+        self.setup_phase = None
+        self.setup_status.setWordWrap(True)
+        details.addWidget(self.setup_status)
+        self.setup_retry = self.button(
+            "Retomar preparação inicial",
+            lambda: self.request("POST", "/setup", callback=lambda _: self.refresh()),
+            details, role="secondary",
+        )
+        self.setup_retry.hide()
         layout.addLayout(metrics)
         self.positions = self.table(
             ["Ticket", "Contrato", "Direção", "Volume", "Entrada", "Stop", "Alvo", "Resultado"], layout,
@@ -776,21 +787,35 @@ class Window(QMainWindow):
         self.show_state(json.loads(message)["state"])
 
     def show_state(self, state):
+        setup = state.get("initial_setup") or {}
+        self.setup_status.setText(setup.get("message", ""))
+        self.setup_status.setVisible(bool(setup))
+        self.setup_retry.setVisible(setup.get("status") == "failed")
+        if setup.get("status") != self.setup_phase:
+            self.setup_phase = setup.get("status")
+            if self.setup_phase in ("completed", "failed"):
+                self.request("GET", "/settings", callback=self.show_settings, quiet=True)
         account = state.get("account") or {}
         self.connected_account = account.get("login") if state["connected"] else None
         day = state.get("day") or {}
         mode = "Operando" if state["running"] else "Entradas pausadas"
+        if state["running"] and state.get("blocked_reason"):
+            mode = "Habilitado · entradas bloqueadas: " + state["blocked_reason"]
         error = state.get("error")
         connected = state["connected"]
         message = error or ("Recuperando ticks históricos…" if state["catching_up"]
                             else "Motor conectado" if connected else "MT5 desconectado. Conecte para operar.")
-        self.set_notice(message, "error" if error else "warning" if not connected
-                        else "info" if state["catching_up"] else "success")
+        if setup.get("status") in ("queued", "running", "failed"):
+            self.set_notice(setup["message"], "error" if setup["status"] == "failed" else "info")
+        else:
+            self.set_notice(message, "error" if error else "warning" if not connected
+                            else "info" if state["catching_up"] else "success")
         for key, value in dict(equity=brl(account.get("equity")), symbol=state.get("symbol") or "—",
                                strategy=state.get("active_strategy") or "—", positions=len(state["positions"])).items():
             self.metrics[key].setText(str(value))
         self.operation_status.setText(f"Operação: {mode if connected else 'aguardando conexão'}")
-        self.operation_status.setProperty("stateTone", "warning" if not connected or not state["running"] else "success")
+        self.operation_status.setProperty("stateTone", "warning" if not connected or not state["running"]
+                                         or state.get("blocked_reason") else "success")
         self.operation_status.style().unpolish(self.operation_status)
         self.operation_status.style().polish(self.operation_status)
         for key, value in dict(mt5=f"Status MT5: {'Conectado' if connected else 'Desconectado'}",

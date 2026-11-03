@@ -83,6 +83,7 @@ def make_core():
     core.running = False
     core.emergency_uncertain = set()
     core.journal_corrupt = False
+    core.jobs = None
     return core
 
 

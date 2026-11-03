@@ -29,6 +29,7 @@ def create_app(env, store=None, broker=None):
         app.state.core, app.state.store, app.state.jobs = core, store, jobs
         core.start_thread()
         try:
+            jobs.initial_setup()
             yield
         finally:
             # Stop producers, then finish background tasks before closing their database.
@@ -67,7 +68,13 @@ def create_app(env, store=None, broker=None):
 
     @app.post("/connect", dependencies=[Depends(auth)])
     def connect():
-        return app.state.core.connect()
+        result = app.state.core.connect()
+        app.state.jobs.initial_setup()
+        return result
+
+    @app.post("/setup", dependencies=[Depends(auth)])
+    def initial_setup():
+        return app.state.jobs.initial_setup()
 
     @app.get("/symbols", dependencies=[Depends(auth)])
     def symbols():

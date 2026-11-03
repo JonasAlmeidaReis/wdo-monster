@@ -7,7 +7,7 @@ from datetime import UTC, datetime, time as clock, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from .broker import MAGIC, OrderNotSent, rollover_due
+from .broker import MAGIC, BrokerDisconnected, OrderNotSent, rollover_due
 from .collector import Collector
 from .db import jb
 from .holidays import collect_holidays
@@ -16,6 +16,10 @@ from .models import D, SP, Settings, StrategyParams
 from .runner import Runner
 
 log = logging.getLogger(__name__)
+
+
+class OrderRejected(ValueError):
+    """A known rejection; this request must not be retried blindly."""
 
 
 class Core:
@@ -27,6 +31,9 @@ class Core:
         self.stop_event = threading.Event()
         self.thread = None
         self.running = False
+        self.connection_lost = False
+        self.entry_block = ""
+        self.rejected_intents = {}
         self.active = None
         self.runner = None
         self.bars = {1: Bars(1), 5: Bars(5)}
@@ -204,6 +211,9 @@ class Core:
             self.pending = None
 
     def enable(self):
+        setup = getattr(self.jobs, "initial_status", None)
+        if setup and setup["status"] != "completed":
+            raise ValueError("Conclua a preparação inicial antes de habilitar entradas")
         if self.journal_corrupt:
             raise ValueError("Diário de emergência corrompido; reconciliação manual necessária")
         self.configure(self.settings)
@@ -294,6 +304,8 @@ class Core:
                 return False
             self.pending = None
             if candidate and self.active and candidate["id"] == self.active["id"] and self.runner:
+                if self.running and not self.connection_lost:
+                    self.error = ""
                 self.audit(
                     "switch_decision",
                     dict(strategy_id=strategy_id, reason=reason, applied=True, rejected_reason=None),
@@ -309,6 +321,8 @@ class Core:
                 raise
             old_runner, self.runner = self.runner, prepared
             self.active = candidate
+            if self.running and not self.connection_lost:
+                self.error = "" if candidate else "SWITCH recomendou não operar"
             if old_runner:
                 old_runner.close()
             self.audit(
@@ -348,6 +362,12 @@ class Core:
             self.day["blocked"] = True
 
     def _sync(self, now, account):
+        for intent_id, result in list(self.rejected_intents.items()):
+            self.store.query(
+                "UPDATE order_intents SET status='rejected',result=%s WHERE id=%s",
+                (jb(result), intent_id),
+            )
+            del self.rejected_intents[intent_id]
         midnight = datetime.combine(now.date(), clock(), SP)
         since = midnight - timedelta(days=7)
         intents = self.store.query(
@@ -460,14 +480,14 @@ class Core:
                 "UPDATE order_intents SET status=%s,result=%s WHERE id=%s", (status, jb(result), intent_id)
             )
         except Exception:
-            self.running = False
             if status == "rejected":
                 self.journal("rejected", id=str(intent_id), comment=request["comment"], result=result)
+                self.rejected_intents[intent_id] = result
             else:
                 self.emergency_uncertain.add(request["comment"])
             raise
         if status == "rejected":
-            raise ValueError(f"Ordem recusada: {result.get('comment', code)}")
+            raise OrderRejected(f"Ordem recusada: {result.get('comment', code)}")
         return result
 
     def flatten(self, reason="manual"):
@@ -509,7 +529,6 @@ class Core:
             if d["type"] not in (0, 1) and d["time_msc"] > self.day["captured_at"].timestamp() * 1000
         ]
         if transfers:
-            self.running = False
             raise ValueError("Movimentação de saldo detectada; reconciliação necessária")
         global_hit = equity <= e0 * (1 - self.settings.limits.daily_pct / 100)
         if global_hit and not self.day["blocked"]:
@@ -521,13 +540,11 @@ class Core:
             self.day["blocked"] = True
             self.audit("global_limit", dict(equity=equity, e0=e0))
         if self.day["blocked"]:
-            self.running = False
             self._flatten("global_limit")
             return
         for position in self.position_cache:
             owner_id = owners.get(position["identifier"])
             if owner_id and (not self.active or self.active["id"] != owner_id):
-                self.running = False
                 if self.runner:
                     self.runner.close()
                     self.runner = None
@@ -570,7 +587,8 @@ class Core:
                     "INSERT INTO candles VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                     (self.settings.symbol, period, bar["time_msc"], jb(bar)),
                 )
-        if self.collector.catching_up or not self.running or not self.active or not self.runner:
+        if (self.collector.catching_up or not self.running or not self.active
+                or self.entry_block or self.emergency_uncertain):
             self.pending = None
             return
         now = datetime.now(SP)
@@ -582,8 +600,13 @@ class Core:
             self.pending = None
             return
         if self.day["blocked"] or str(self.active["family"]) in self.day["blocked_families"]:
+            self.pending = None
             return
         params = StrategyParams.model_validate(self.active["params"])
+        if self.runner is None:
+            if not changed[params.timeframe]:
+                return
+            self.runner = self._prepare_runner(self.active)
         if self.pending and tick.time_msc > self.pending[1]:
             signal, _ = self.pending
             self.pending = None
@@ -625,7 +648,7 @@ class Core:
                     )
 
     def _enter(self, signal, tick, params, now):
-        if self.journal_corrupt:
+        if self.journal_corrupt or self.entry_block:
             return
         account = self.broker.guard(self.settings.confirmed_account)
         if self.broker.positions() or self.broker.orders() or self.emergency_uncertain:
@@ -671,17 +694,19 @@ class Core:
             return
         account = self.broker.guard(self.settings.confirmed_account)
         self.account = account
+        if self.connection_lost:
+            self.audit("connection_restored", {})
+            self.connection_lost = False
+            self.error = "" if self.active else "Aguardando coleta e recomendação do SWITCH"
         self.store.lock_account(account["login"])
         self.position_cache, self.order_cache = self.broker.positions(), self.broker.orders()
         if len(self.position_cache) > 1:
-            self.running = False
-            self.error = "Exposição inesperada: mais de uma posição"
             self._flatten("multiple_positions")
+            raise ValueError("Exposição inesperada: mais de uma posição")
         if any(p["magic"] != MAGIC for p in self.position_cache) or any(
             o["magic"] != MAGIC for o in self.order_cache
         ):
-            self.running = False
-            self.error = "Intervenção externa detectada; pause e reconcilie a conta"
+            raise ValueError("Intervenção externa detectada; reconciliação necessária")
         if time.monotonic() - self.last_snapshot >= 1:
             owners, deals = self._sync(now, account)
             self.store.query(
@@ -697,8 +722,15 @@ class Core:
                 if position["magic"] == MAGIC and (
                     position["identifier"] not in owners or not position["sl"] or not position["tp"]
                 ):
-                    self.running = False
                     self._flatten("Posição sem proteção ou identificação")
+                    raise ValueError("Aguardando encerramento de posição sem proteção ou identificação")
+            if self.entry_block:
+                self.audit("core_recovered", dict(previous_error=self.entry_block))
+                self.entry_block = ""
+                self.error = "" if self.active else "Aguardando coleta e recomendação do SWITCH"
+        setup = getattr(self.jobs, "initial_status", None)
+        if setup and setup["status"] != "completed":
+            return
         session = self.settings.session(now.date())
         if not session or now.time() >= session[2]:
             self.pending = None
@@ -709,9 +741,7 @@ class Core:
             self.store.contract(self.contract)
         if rollover_due(self.contract.expiration, now.date(), self.settings):
             if self.position_cache or self.order_cache:
-                self.running = False
-                self.error = "Rolagem aguardando encerramento da exposição"
-                return
+                raise ValueError("Rolagem aguardando encerramento da exposição")
             candidates = sorted(
                 (
                     s
@@ -721,7 +751,6 @@ class Core:
                 key=lambda s: s["expiration_time"],
             )
             if not candidates:
-                self.running = False
                 raise ValueError("Nenhum próximo contrato WDO disponível")
             self.settings.symbol = candidates[0]["name"]
             self.store.config("settings", self.settings.model_dump(mode="json"))
@@ -754,13 +783,25 @@ class Core:
                     self.step()
             except Exception as exc:
                 with self.lock:
-                    self.running = False
+                    temporary = isinstance(exc, BrokerDisconnected)
+                    changed = self.error != str(exc)
+                    was_running = self.running
                     self.pending = None
-                    if self.runner:
+                    if self.runner and not isinstance(exc, (BrokerDisconnected, OrderRejected)):
                         self.runner.close()
                         self.runner = None
                     self.error = str(exc)
-                log.exception("CORE pausado")
+                    self.entry_block = str(exc)
+                    self.connection_lost = temporary
+                if changed:
+                    log.exception("CORE aguardando conexão" if temporary else "CORE aguardando recuperação")
+                    try:
+                        self.audit(
+                            "connection_lost" if temporary else "core_error",
+                            dict(error=str(exc), was_running=was_running),
+                        )
+                    except Exception:
+                        log.exception("Não foi possível registrar a falha no banco")
                 # Server-side stops remain active; time/global exits also work during DB failure.
                 try:
                     if self.broker.connected and self.settings.confirmed_account:
@@ -784,8 +825,21 @@ class Core:
 
     def status(self):
         with self.lock:
+            blocked = self.entry_block
+            if self.journal_corrupt:
+                blocked = "Diário de emergência corrompido; reconciliação manual necessária"
+            elif self.emergency_uncertain:
+                blocked = "Envio incerto; aguardando reconciliação no MT5"
+            elif self.day and self.day["blocked"]:
+                blocked = "Limite global atingido; entradas bloqueadas até a próxima sessão"
+            elif self.active and self.day and str(self.active["family"]) in self.day["blocked_families"]:
+                blocked = "Estratégia bloqueada pelo limite diário"
+            elif self.running and self.active and self.runner is None and not blocked:
+                blocked = "Aguardando próximo candle para recuperar a estratégia"
             return dict(
                 running=self.running,
+                blocked_reason=blocked,
+                initial_setup=getattr(self.jobs, "initial_status", None),
                 connected=self.broker.connected,
                 error=self.error,
                 account=self.account,

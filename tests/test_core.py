@@ -6,8 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from wdo_monster.broker import MAGIC, Broker, OrderNotSent
-from wdo_monster.core import Core
+from wdo_monster.broker import MAGIC, Broker, BrokerDisconnected, OrderNotSent
+from wdo_monster.core import Core, OrderRejected
 from wdo_monster.market import Bars
 from wdo_monster.models import D, SP, Settings, Tick
 from wdo_monster.runner import Runner
@@ -33,6 +33,91 @@ def sending_broker():
         100 if name == "order_calc_margin" else SimpleNamespace(retcode=0)
     ))
     return broker
+
+
+def test_initial_preparation_blocks_trading_until_completed(core):
+    core.jobs = SimpleNamespace(initial_status={"status": "running"})
+    with pytest.raises(ValueError, match="preparação inicial"):
+        core.enable()
+    core.broker.guard.assert_not_called()
+
+
+def test_temporary_disconnect_keeps_enabled_runner_but_discards_pending_signal(core):
+    core.running = True
+    core.runner = Mock()
+    core.pending = ("old signal", 1)
+    core.step = Mock(side_effect=BrokerDisconnected("Terminal desconectado"))
+    core.broker.connected = False
+
+    class OneStep(threading.Event):
+        def wait(self, timeout):
+            self.set()
+
+    core.stop_event = OneStep()
+    core._loop()
+    assert core.running
+    assert core.connection_lost
+    assert core.pending is None
+    core.runner.close.assert_not_called()
+    assert core.store.event.call_args.args[0] == "connection_lost"
+
+
+def test_reconnection_clears_error_without_enabling_paused_entries(core, monkeypatch):
+    core.settings.symbol = "WDOZ26"
+    core.connection_lost = True
+    core.error = "Terminal desconectado; aguardando reconexão"
+    core.broker.guard.return_value = {"login": 123}
+    core._sync = Mock(return_value=({}, []))
+    core._protect = Mock()
+    core.collector = Mock(symbol="WDOZ26", cursor=1000)
+    core.collector.step.return_value = []
+    monkeypatch.setattr("wdo_monster.core.rollover_due", lambda *args: False)
+    core.step()
+    assert not core.running
+    assert not core.connection_lost
+    assert "desconectado" not in core.error
+    core.store.event.assert_called_once_with("connection_restored", {})
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("failure", [OrderRejected("Recusada"), RuntimeError("Banco indisponível")])
+def test_failure_preserves_user_enablement_and_discards_failed_signal(core, enabled, failure):
+    core.running = enabled
+    core.runner = Mock()
+    runner = core.runner
+    core.pending = ("old signal", 1)
+    core.broker.connected = False
+    core.step = Mock(side_effect=failure)
+
+    class OneStep(threading.Event):
+        def wait(self, timeout):
+            self.set()
+
+    core.stop_event = OneStep()
+    core._loop()
+    assert core.running == enabled
+    assert core.pending is None
+    assert core.entry_block == str(failure)
+    assert (core.runner is runner) == isinstance(failure, OrderRejected)
+
+
+def test_successful_preflight_clears_error_without_manual_start(core, monkeypatch):
+    core.running = True
+    core.settings.symbol = "WDOZ26"
+    core.entry_block = core.error = "Banco indisponível"
+    core.broker.guard.return_value = {"login": 123}
+    core._sync = Mock(return_value=({}, []))
+    core._protect = Mock()
+    core.collector = Mock(symbol="WDOZ26", cursor=1000)
+    core.collector.step.return_value = []
+    monkeypatch.setattr("wdo_monster.core.rollover_due", lambda *args: False)
+    core.step()
+    assert core.running
+    assert not core.entry_block
+    core.store.event.assert_called_once_with("core_recovered", dict(previous_error="Banco indisponível"))
+    core.pause()
+    core.step()
+    assert not core.running
 
 
 @pytest.mark.parametrize("failure", ["guard", "order_calc_margin", "order_check", "margin"])
@@ -102,7 +187,8 @@ def test_known_rejection_is_recovered_if_database_update_fails(core, action, ins
 @pytest.mark.parametrize("hour,minute,closed,should_flatten", [
     (12, 59, False, False), (13, 0, False, True), (13, 1, False, True), (12, 0, True, True),
 ])
-def test_database_failure_obeys_session_close(core, monkeypatch, hour, minute, closed, should_flatten):
+@pytest.mark.parametrize("audit_failure", [False, True])
+def test_database_failure_obeys_session_close(core, monkeypatch, hour, minute, closed, should_flatten, audit_failure):
     now = datetime(2026, 10, 30, hour, minute, tzinfo=SP)
     core.settings = Settings(
         confirmed_account=123, calendar_valid_until=now.date(),
@@ -112,6 +198,8 @@ def test_database_failure_obeys_session_close(core, monkeypatch, hour, minute, c
     core.broker.guard.return_value = {"equity": 10000}
     core.step = Mock(side_effect=RuntimeError("Banco indisponível"))
     core._flatten = Mock()
+    if audit_failure:
+        core.store.event.side_effect = RuntimeError("Banco indisponível")
 
     class OneStep(threading.Event):
         def wait(self, timeout):
@@ -121,6 +209,22 @@ def test_database_failure_obeys_session_close(core, monkeypatch, hour, minute, c
     monkeypatch.setattr("wdo_monster.core.datetime", SimpleNamespace(now=lambda tz: now))
     core._loop()
     assert core._flatten.called == should_flatten
+
+
+def test_known_rejection_is_reconciled_after_database_recovery_without_restart(core):
+    core.running = True
+    core.broker.send.side_effect = OrderNotSent("Sem margem")
+    core.store.query.side_effect = [[], RuntimeError("Banco indisponível")]
+    with pytest.raises(RuntimeError):
+        core._send({}, "entry")
+    assert core.running
+    assert len(core.rejected_intents) == 1
+    core.store.query.side_effect = None
+    core.store.query.return_value = []
+    core.broker.history.return_value = []
+    core._sync(datetime.now(SP), {"login": 123})
+    assert not core.rejected_intents
+    assert not core.emergency_uncertain
 
 
 @pytest.mark.parametrize("journal_only", [False, True])
@@ -228,7 +332,7 @@ def test_emergency_global_block_survives_recovery_and_restart(core, monkeypatch)
     assert restored.day["blocked"]
 
 
-@pytest.mark.parametrize("resume", ["enable", "switch"])
+@pytest.mark.parametrize("resume", ["enable", "switch", "automatic"])
 def test_timeout_discards_worker_and_resume_restores_state(core, monkeypatch, resume):
     now = datetime(2026, 10, 30, 12, tzinfo=SP)
 
@@ -242,6 +346,7 @@ def test_timeout_discards_worker_and_resume_restores_state(core, monkeypatch, re
     strategy = dict(id=1, family="family", status="approved", enabled=True, params={},
                     code="def on_bar(context, state, params):\n    while True: pass")
     core.active = strategy
+    core.running = resume == "automatic"
     core.runner = Runner(strategy["code"], {}, timeout=0.05)
     failed = core.runner
     core.step = lambda: core.runner.evaluate({})
@@ -266,8 +371,17 @@ def test_timeout_discards_worker_and_resume_restores_state(core, monkeypatch, re
     try:
         if resume == "enable":
             core.enable()
-        else:
+        elif resume == "switch":
             assert core.switch(1, "retry")
+        else:
+            assert core.running
+            core.entry_block = ""
+            core.collector.catching_up = False
+            core.account = {"equity": 10000}
+            core.bars[5].push(Tick(time_msc=int((now - timedelta(minutes=5)).timestamp() * 1000),
+                                   bid=5000, ask=5001, last=5000, flags=8))
+            core._tick(Tick(time_msc=int(now.timestamp() * 1000), bid=5000, ask=5001,
+                            last=5000, flags=8))
         assert core.runner is not failed
         assert core.runner.evaluate({}).side == "none"
         assert core.runner.state == {"saved": 7}

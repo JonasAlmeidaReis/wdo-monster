@@ -11,6 +11,10 @@ class OrderNotSent(ValueError):
     """The request never reached order_send."""
 
 
+class BrokerDisconnected(ConnectionError):
+    """A temporary server disconnect, before any order is sent."""
+
+
 class Broker:
     def __init__(self, path, module=None, timezone="UTC"):
         self.path = path
@@ -48,7 +52,9 @@ class Broker:
 
     def call(self, name, *args, **kwargs):
         with self.lock:
-            result = getattr(self.mt5, name)(*args, **kwargs)
+            method = getattr(self.mt5, name)
+            # MT5 order_check rejects even an empty keyword dictionary.
+            result = method(*args, **kwargs) if kwargs else method(*args)
             if result is None:
                 raise RuntimeError(f"MT5 {name}: {self.mt5.last_error()}")
             return result
@@ -75,8 +81,12 @@ class Broker:
         if account["login"] != expected_account:
             raise ValueError("Conta MT5 diferente da conta confirmada")
         terminal = self.call("terminal_info")
-        if not terminal.connected or not terminal.trade_allowed or terminal.tradeapi_disabled:
-            raise ValueError("Terminal desconectado ou negociação por Python desabilitada")
+        if not terminal.connected:
+            raise BrokerDisconnected("Terminal desconectado; aguardando reconexão")
+        if not terminal.trade_allowed:
+            raise ValueError("Negociação algorítmica desabilitada no terminal MT5")
+        if terminal.tradeapi_disabled:
+            raise ValueError("Negociação pela API Python desabilitada nas opções do MT5")
         if not account["trade_allowed"] or not account["trade_expert"]:
             raise ValueError("Conta não permite negociação automatizada")
         return account
@@ -100,10 +110,15 @@ class Broker:
         ]
 
     def contract(self, symbol, tradable=True):
+        if not symbol.startswith("WDO"):
+            raise ValueError("Selecione um contrato WDO negociável")
+        if not self.call("symbol_select", symbol, True):
+            raise RuntimeError(
+                f"Não foi possível selecionar {symbol} no MT5. Para vencidos, confira "
+                "Ativos (Ctrl+U) → Exibir contratos expirados e o servidor conectado."
+            )
         info = self.call("symbol_info", symbol)
-        if not symbol.startswith("WDO") or (
-            tradable and info.trade_mode == self.mt5.SYMBOL_TRADE_MODE_DISABLED
-        ):
+        if tradable and info.trade_mode == self.mt5.SYMBOL_TRADE_MODE_DISABLED:
             raise ValueError("Selecione um contrato WDO negociável")
         expiration = (
             datetime.fromtimestamp(self._utc_time(info.expiration_time, 1), UTC)
@@ -112,8 +127,6 @@ class Broker:
         )
         if not expiration:
             raise ValueError("Contrato precisa de vencimento explícito; símbolo contínuo não é aceito")
-        if not self.call("symbol_select", symbol, True):
-            raise RuntimeError("Não foi possível selecionar o contrato")
         return Contract(
             symbol=symbol,
             tick_size=str(info.trade_tick_size),

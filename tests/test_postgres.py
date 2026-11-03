@@ -81,6 +81,73 @@ def test_seed_preserves_existing_code_and_parameters(store):
     assert len(store.query("SELECT id FROM strategies")) == 7
 
 
+def test_initial_setup_end_to_end_uses_real_storage_and_backtest_engine(store, monkeypatch):
+    from unittest.mock import Mock
+    from wdo_monster import bootstrap
+    from wdo_monster.jobs import Jobs
+    from wdo_monster.models import Contract
+
+    now = datetime(2026, 11, 3, 12, tzinfo=SP)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(bootstrap, "datetime", Clock)
+    for module in ("wdo_monster.bootstrap", "wdo_monster.jobs", "wdo_monster.core"):
+        monkeypatch.setattr(module + ".collect_holidays", lambda settings, *args: settings)
+    store.seed()
+    broker = Mock(connected=False)
+    broker.mt5.ACCOUNT_TRADE_MODE_DEMO = 0
+    account = dict(login=123, trade_mode=0, equity=1000, currency="BRL")
+
+    def connect():
+        broker.connected = True
+        return account
+
+    broker.connect.side_effect = connect
+    broker.guard.return_value = account
+    broker.positions.return_value = broker.orders.return_value = []
+    expiration = datetime(2026, 10, 30, 18, tzinfo=SP)
+    broker.symbols.return_value = [dict(name="WDOX26", expiration_time=expiration.timestamp()),
+                                   dict(name="WDOZ26", expiration_time=(expiration + timedelta(days=30)).timestamp())]
+    broker.contract.side_effect = lambda symbol, **kwargs: Contract(
+        symbol=symbol, tick_size="0.5", tick_value="5", expiration=expiration if symbol == "WDOX26"
+        else expiration + timedelta(days=30),
+    )
+    start = datetime(2026, 10, 1, 9, tzinfo=SP)
+    ticks = [Tick(time_msc=int((start + timedelta(minutes=i)).timestamp() * 1000),
+                  bid=5000, ask=5000.5, last=5000, volume=1, flags=8) for i in range(31)]
+    current_ticks = [t.model_copy(update={"time_msc": t.time_msc + 33 * 86_400_000}) for t in ticks]
+    broker.ticks.side_effect = lambda symbol, lo, hi: [
+        t for t in (ticks if symbol == "WDOX26" else current_ticks) if lo <= t.time_msc <= hi
+    ]
+    core = Core(store, broker)
+    jobs = Jobs(store, core, "")
+    core.jobs = jobs
+    jobs._submit = Mock()
+    try:
+        jobs.initial_setup()
+        bootstrap.prepare(jobs)
+        assert jobs.initial_status["status"] == "completed", jobs.initial_status
+        rows = store.query("SELECT request,status,result FROM backtests")
+        assert len(rows) == 7
+        assert all(r["status"] == "completed" and r["request"]["capital"] == "1000" for r in rows)
+        assert all(r["result"]["initial_capital"] == "1000" for r in rows)
+        assert store.one("SELECT count(*) AS n FROM candles WHERE symbol='WDOZ26'")["n"] > 0
+        assert store.one("SELECT symbol FROM checkpoints")["symbol"] == "WDOZ26"
+        assert not core.running
+        assert core.settings.symbol == "WDOZ26"
+        assert core.settings.calendar_valid_until is None
+        count = store.one("SELECT count(*) AS n FROM collection_runs")["n"]
+        bootstrap.prepare(jobs)
+        assert store.one("SELECT count(*) AS n FROM collection_runs")["n"] == count
+        assert store.one("SELECT count(*) AS n FROM backtests")["n"] == 7
+    finally:
+        jobs.close()
+
+
 def test_seed_does_not_recreate_a_seed_replaced_by_a_manual_version(store):
     store.seed()
     original = store.one("SELECT * FROM strategies WHERE name=%s", (SEEDS[0][0],))
@@ -226,7 +293,8 @@ def test_api_auth_pending_backtest_routes_and_review(store):
             assert "state" in ws.receive_json()
 
 
-def test_global_limit_flattens_and_latches_even_when_paused(store, monkeypatch, tmp_path):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_global_limit_flattens_and_latches_even_when_paused(store, monkeypatch, tmp_path, enabled):
     monkeypatch.chdir(tmp_path)
     now = datetime.now(SP)
     broker = SimpleNamespace(
@@ -234,10 +302,11 @@ def test_global_limit_flattens_and_latches_even_when_paused(store, monkeypatch, 
     )
     core = Core(store, broker)
     core.settings = Settings(confirmed_account=123)
+    core.running = enabled
     core._ensure_day(now, {"login": 123, "equity": 10000}, [])
     core._protect(now, {"login": 123, "equity": 9500}, {}, [])
     assert core.day["blocked"]
-    assert not core.running
+    assert core.running == enabled
     assert store.one("SELECT blocked FROM trading_days")["blocked"]
     assert (tmp_path / ".local/emergency.jsonl").exists()
 

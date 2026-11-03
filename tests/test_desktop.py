@@ -663,6 +663,28 @@ def test_operation_capital_format(desktop_window, capital, expected):
     assert desktop_window.operation_fields["capital"].text() == f"Capital inicial do dia: {expected}"
 
 
+def test_initial_setup_status_and_retry_are_visible(desktop_window):
+    desktop_window.request = Mock()
+    state = dict(connected=True, running=False, catching_up=False, positions=[])
+    desktop_window.show_state(dict(state, initial_setup=dict(status="running", message="Etapa 2/5 — Coletando")))
+    assert "Etapa 2/5" in desktop_window.setup_status.text()
+    assert desktop_window.setup_retry.isHidden()
+    desktop_window.show_state(dict(state, initial_setup=dict(status="failed", message="Histórico indisponível")))
+    assert not desktop_window.setup_retry.isHidden()
+    desktop_window.show_state(dict(state, initial_setup=dict(status="completed", message="Concluído")))
+    assert desktop_window.setup_retry.isHidden()
+    assert desktop_window.request.call_count == 2
+
+
+def test_technical_block_is_not_shown_as_manual_pause(desktop_window):
+    desktop_window.show_state(dict(connected=True, running=True, catching_up=False, positions=[],
+                                   blocked_reason="Envio incerto; aguardando reconciliação no MT5"))
+    assert "Habilitado" in desktop_window.operation_status.text()
+    assert "Envio incerto" in desktop_window.operation_status.text()
+    assert "pausadas" not in desktop_window.operation_status.text()
+    assert desktop_window.operation_status.property("stateTone") == "warning"
+
+
 @pytest.mark.parametrize("equity, expected", [(1000000.0, "R$ 1.000.000,00"),
                                               ("1000000.00", "R$ 1.000.000,00"),
                                               ("-1234.56", "R$ -1.234,56"), (0, "R$ 0,00"), (None, "—")])

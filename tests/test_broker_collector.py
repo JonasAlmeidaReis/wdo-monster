@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from wdo_monster.broker import Broker, rollover_due
+from wdo_monster.broker import Broker, BrokerDisconnected, rollover_due
 from wdo_monster.collector import Collector
 from wdo_monster.models import Settings, Tick
 
@@ -15,6 +15,34 @@ class Account:
         return self.data
 
 
+def test_order_check_native_binding_does_not_receive_empty_keyword_arguments():
+    mt5 = pytest.importorskip("MetaTrader5")
+    # An invalid request exercises the native argument parser without connecting or sending orders.
+    with pytest.raises(RuntimeError, match="MT5 order_check") as exc:
+        Broker("", mt5).call("order_check", None)
+    assert "Unnamed arguments not allowed" not in str(exc.value)
+
+
+def test_broker_call_preserves_required_keyword_arguments():
+    module = SimpleNamespace(symbols_get=lambda *, group: group)
+    assert Broker("", module).call("symbols_get", group="WDO*") == "WDO*"
+
+
+@pytest.mark.parametrize("flag,error,message", [
+    ("connected", BrokerDisconnected, "desconectado"),
+    ("trade_allowed", ValueError, "algorítmica"),
+    ("tradeapi_disabled", ValueError, "API Python"),
+])
+def test_guard_distinguishes_connection_and_permissions(flag, error, message):
+    terminal = SimpleNamespace(connected=True, trade_allowed=True, tradeapi_disabled=False)
+    setattr(terminal, flag, flag == "tradeapi_disabled")
+    broker = Broker("", SimpleNamespace(
+        ACCOUNT_TRADE_MODE_DEMO=0, account_info=Account, terminal_info=lambda: terminal,
+    ))
+    with pytest.raises(error, match=message):
+        broker.guard(123)
+
+
 def test_real_account_and_account_change_block_every_send():
     module = SimpleNamespace(ACCOUNT_TRADE_MODE_DEMO=0, account_info=lambda: Account(mode=2))
     broker = Broker("", module)
@@ -23,6 +51,7 @@ def test_real_account_and_account_change_block_every_send():
     module.account_info = lambda: Account(login=456)
     with pytest.raises(ValueError, match="diferente"):
         broker.send({}, 123)
+
 
 
 def test_duplicate_ticks_at_boundary_preserved_once():
@@ -34,6 +63,20 @@ def test_duplicate_ticks_at_boundary_preserved_once():
     collector.select("WDOZ26")
     assert len(collector.step(1000)) == 2
     assert len(collector.step(1000)) == 1
+
+
+def test_expired_contract_is_selected_before_reading_its_metadata():
+    selected = []
+    info = SimpleNamespace(expiration_time=1793408400, trade_tick_size=0.5,
+                           trade_tick_value_loss=5, trade_tick_value=5, volume_min=1,
+                           volume_step=1, volume_max=100, trade_stops_level=0, point=0.5)
+    module = SimpleNamespace(
+        symbol_select=lambda symbol, value: selected.append((symbol, value)) or True,
+        symbol_info=lambda symbol: info if selected else None,
+    )
+    contract = Broker("", module).contract("WDOX26", tradable=False)
+    assert contract.symbol == "WDOX26"
+    assert selected == [("WDOX26", True)]
 
 
 def test_rollover_before_expiration_respects_weekend():
