@@ -126,22 +126,21 @@ def prepare(jobs):
                 except (ValueError, RuntimeError):
                     expired = None
             if expired is None:
-                raise ValueError(
-                    f"Contrato atual definido, mas o MT5 não disponibilizou o último WDO vencido ({expected}). "
-                    "Confira Ativos (Ctrl+U) → Exibir contratos expirados e o servidor conectado; "
-                    "a ausência na consulta atual não significa que nunca houve histórico. Retome a preparação"
+                jobs.setup_notice(
+                    "running", f"Etapa 2/5 — {expected} indisponível; pulando o vencido. "
+                    "Os backtests usarão o período coletado do contrato atual."
                 )
-            start, end = contract_window(expired["name"])
+            start, end = contract_window(expired["name"] if expired else current["name"])
             current_start, current_end = contract_window(current["name"])
             plan = dict(
-                current=current["name"], expired=expired["name"],
+                current=current["name"], expired=expired["name"] if expired else None,
                 past_start=start.isoformat(), past_end=min(end, now).isoformat(),
                 current_start=current_start.isoformat(),
                 current_end=min(current_end, now).isoformat(),
             )
-            jobs.setup_notice("running", f"Etapa 1/5 — Atual: {plan['current']}; vencido: {plan['expired']}.", plan=plan)
+            jobs.setup_notice("running", f"Etapa 1/5 — Atual: {plan['current']}; vencido: {plan['expired'] or 'indisponível'}.", plan=plan)
         start, end = contract_window(plan["current"])
-        past_start, past_end = contract_window(plan["expired"])
+        past_start, past_end = contract_window(plan["expired"] or plan["current"])
         if (plan["current_start"] != start.isoformat()
                 or plan["past_start"] != past_start.isoformat()
                 or plan["past_end"] != min(past_end, now).isoformat()):
@@ -155,17 +154,30 @@ def prepare(jobs):
             (plan["expired"], plan["past_start"], plan["past_end"], 2),
             (plan["current"], plan["current_start"], plan["current_end"], 3),
         ):
-            cursor, end = datetime.fromisoformat(start), datetime.fromisoformat(end)
-            total = 0
-            while cursor < end:
-                stop = min(cursor + timedelta(days=30), end)
-                request = CollectionRequest(symbol=symbol, start=cursor, end=stop)
-                jobs.setup_notice("running", f"Etapa {stage}/5 — Coletando {symbol}: {cursor:%d/%m/%Y} a {stop:%d/%m/%Y}.", step=stage)
-                total += collect(jobs, request)
-                cursor = stop
-            if total == 0:
-                raise ValueError(f"Nenhum tick disponibilizado para {symbol} no período solicitado")
-        jobs.setup_notice("running", "Etapa 4/5 — Preparando sete backtests com capital de R$ 1.000,00.")
+            if symbol is None:
+                continue
+            try:
+                cursor, end = datetime.fromisoformat(start), datetime.fromisoformat(end)
+                total = 0
+                while cursor < end:
+                    stop = min(cursor + timedelta(days=30), end)
+                    request = CollectionRequest(symbol=symbol, start=cursor, end=stop)
+                    jobs.setup_notice("running", f"Etapa {stage}/5 — Coletando {symbol}: {cursor:%d/%m/%Y} a {stop:%d/%m/%Y}.", step=stage)
+                    total += collect(jobs, request)
+                    cursor = stop
+                if total == 0:
+                    raise ValueError(f"Nenhum tick disponibilizado para {symbol} no período solicitado")
+            except (ValueError, RuntimeError) as exc:
+                if stage != 2 or jobs.closed:
+                    raise
+                plan = dict(plan, expired=None)
+                jobs.setup_notice("running", f"Etapa 2/5 — Pulando o vencido: {exc}. "
+                                  "Os backtests usarão o período coletado do contrato atual.", plan=plan)
+        symbol = plan["expired"] or plan["current"]
+        start = plan["past_start"] if plan["expired"] else plan["current_start"]
+        end = plan["past_end"] if plan["expired"] else plan["current_end"]
+        jobs.setup_notice("running", f"Etapa 4/5 — Preparando sete backtests de {symbol} "
+                          f"({start} a {end}) com capital de R$ 1.000,00.")
         catalog = json.loads(files("wdo_monster").joinpath("catalog.json").read_text(encoding="utf-8"))
         seeds = store.query("SELECT * FROM strategies WHERE origin='seed' AND version=1 AND status='approved' AND enabled")
         selected = [next((s for s in seeds if s["name"] == item["name"] and s["hash"] == item["hash"]), None)
@@ -173,15 +185,15 @@ def prepare(jobs):
         if len(selected) != 7 or any(s is None for s in selected):
             raise ValueError("As sete estratégias iniciais aprovadas não foram encontradas sem alterações")
         settings = jobs.core.settings.model_copy(update={"calendar_valid_until": now.date()})
-        settings = collect_holidays(settings, datetime.fromisoformat(plan["past_start"]).year, now.year)
+        settings = collect_holidays(settings, datetime.fromisoformat(start).year, now.year)
         contract = Contract.model_validate(store.one(
-            "SELECT data FROM contracts WHERE symbol=%s", (plan["expired"],),
+            "SELECT data FROM contracts WHERE symbol=%s", (symbol,),
         )["data"])
         for index, strategy in enumerate(selected, 1):
             if jobs.closed:
                 raise RuntimeError("Aplicação encerrada; a preparação será retomada na próxima abertura")
-            request = BacktestRequest(strategy_id=strategy["id"], symbol=plan["expired"],
-                                      start=plan["past_start"], end=plan["past_end"], capital="1000")
+            request = BacktestRequest(strategy_id=strategy["id"], symbol=symbol,
+                                      start=start, end=end, capital="1000")
             jobs.setup_notice("running", f"Etapa 4/5 — Backtest {index}/7: {strategy['name']} · R$ 1.000,00.",
                               backtests_done=index - 1)
             row = store.one(

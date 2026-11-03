@@ -28,12 +28,16 @@ def setup_job(monkeypatch):
     seeds = [dict(s, id=i) for i, s in enumerate(catalog, 1)]
     metadata = Contract(symbol="WDOX26", tick_size="0.5", tick_value="5",
                         expiration=datetime(2026, 10, 30, 18, tzinfo=SP))
+    current_metadata = metadata.model_copy(update={
+        "symbol": "WDOZ26", "expiration": datetime(2026, 11, 30, 18, tzinfo=SP),
+    })
     store = Mock()
     store.query.side_effect = lambda sql, args=(): seeds if "FROM strategies" in sql else []
 
     def one(sql, args=()):
         if "FROM contracts" in sql:
-            return {"data": metadata.model_dump(mode="json")}
+            contract = current_metadata if args[0] == "WDOZ26" else metadata
+            return {"data": contract.model_dump(mode="json")}
         if "WHERE id=" in sql:
             return dict(status="completed", error=None, result={"ticks": 100})
         return None
@@ -47,7 +51,7 @@ def setup_job(monkeypatch):
         dict(name="WDOX26", expiration_time=metadata.expiration.timestamp()),
         dict(name="WDOF27", expiration_time=datetime(2026, 12, 30, 18, tzinfo=SP).timestamp()),
     ]
-    broker.contract.return_value = metadata
+    broker.contract.side_effect = lambda symbol, **kwargs: current_metadata if symbol == "WDOZ26" else metadata
     core = Mock(settings=Settings(), broker=broker, running=False, emergency_uncertain=set())
     core.connect.return_value = {"login": 123, "demo": True}
     core.configure.side_effect = lambda value: setattr(core, "settings", value)
@@ -122,14 +126,11 @@ def test_resume_clamps_a_previous_full_history_plan_to_the_operating_month(setup
     assert jobs._collect.call_args_list[0].args[1].start == datetime(2026, 10, 1, tzinfo=SP)
 
 
-@pytest.mark.parametrize("failure", ["expired", "empty", "collection", "backtest", "seed", "account", "exposure"])
+@pytest.mark.parametrize("failure", ["empty", "collection", "backtest", "seed", "account", "exposure"])
 def test_failure_is_visible_and_never_enables_trading(setup_job, failure):
     jobs = setup_job
     original = jobs.store.one.side_effect
-    if failure == "expired":
-        jobs.core.broker.symbols.return_value = jobs.core.broker.symbols.return_value[:1]
-        jobs.core.broker.contract.side_effect = RuntimeError("Símbolo ausente")
-    elif failure == "seed":
+    if failure == "seed":
         jobs.store.query.side_effect = lambda *args: []
     elif failure == "account":
         jobs.initial_status["account"] = 456
@@ -204,11 +205,76 @@ def test_missing_latest_expired_contract_does_not_silently_choose_an_older_one(s
     jobs.core.broker.symbols.return_value[1] = dict(
         name="WDOV26", expiration_time=datetime(2026, 9, 30, tzinfo=SP).timestamp(),
     )
-    jobs.core.broker.contract.side_effect = RuntimeError("WDOX26 indisponível")
+    original = jobs.core.broker.contract.side_effect
+    def contract(symbol, **kwargs):
+        if symbol == "WDOX26":
+            raise RuntimeError("WDOX26 indisponível")
+        return original(symbol, **kwargs)
+
+    jobs.core.broker.contract.side_effect = contract
+    prepare(jobs)
+    assert jobs.initial_status["status"] == "completed"
+    assert any("WDOX26 indisponível" in message for message in jobs.messages)
+    assert all(call.args[1].symbol == "WDOZ26" for call in jobs._collect.call_args_list)
+    assert len(jobs._backtest.call_args_list) == 7
+    assert all(call.args[2].symbol == "WDOZ26" for call in jobs._backtest.call_args_list)
+
+
+@pytest.mark.parametrize("failure", ["metadata", "invalid_metadata", "collection", "empty"])
+def test_expired_contract_failure_uses_current_period_for_backtests_and_resume(setup_job, failure):
+    jobs = setup_job
+    if failure in ("metadata", "invalid_metadata"):
+        jobs.core.broker.symbols.return_value = jobs.core.broker.symbols.return_value[:1]
+        original = jobs.core.broker.contract.side_effect
+
+        def contract(symbol, **kwargs):
+            if symbol == "WDOX26":
+                if failure == "metadata":
+                    raise RuntimeError("Símbolo ausente")
+                return original(symbol, **kwargs).model_copy(update={"expiration": None})
+            return original(symbol, **kwargs)
+
+        jobs.core.broker.contract.side_effect = contract
+    else:
+        original = jobs.store.one.side_effect
+
+        def one(sql, args=()):
+            if "FROM collection_runs WHERE id=" in sql and jobs._collect.call_args.args[1].symbol == "WDOX26":
+                return dict(status="failed" if failure == "collection" else "completed",
+                            error="Falha MT5", result={"ticks": 0})
+            return original(sql, args)
+
+        jobs.store.one.side_effect = one
+    for _ in range(2):
+        jobs._collect.reset_mock()
+        jobs._backtest.reset_mock()
+        prepare(jobs)
+        assert jobs.initial_status["status"] == "completed", jobs.initial_status
+        assert jobs.initial_status["plan"]["expired"] is None
+        assert any("backtests usarão" in message for message in jobs.messages)
+        assert any(call.args[1].symbol == "WDOZ26" for call in jobs._collect.call_args_list)
+        assert len(jobs._backtest.call_args_list) == 7
+        for call in jobs._backtest.call_args_list:
+            request, metadata = call.args[2:4]
+            assert request.symbol == metadata.symbol == "WDOZ26"
+            assert request.start == datetime(2026, 11, 1, tzinfo=SP)
+            assert request.end == datetime(2026, 11, 3, 9, tzinfo=SP)
+            assert request.capital == 1000
+        jobs.core.enable.assert_not_called()
+
+
+def test_shutdown_during_expired_collection_does_not_continue_to_current(setup_job):
+    jobs = setup_job
+
+    def close(*args):
+        jobs.closed = True
+        raise RuntimeError("Aplicação encerrada")
+
+    jobs._collect.side_effect = close
     prepare(jobs)
     assert jobs.initial_status["status"] == "failed"
-    assert "WDOX26" in jobs.initial_status["message"]
-    jobs._collect.assert_not_called()
+    assert jobs._collect.call_count == 1
+    jobs._backtest.assert_not_called()
 
 
 def test_historical_candles_are_built_from_trades_without_enabling_core():

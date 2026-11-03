@@ -52,11 +52,7 @@ Em um banco novo, a preparação inicial começa automaticamente ao abrir o back
 4. Sete backtests das versões originais aprovadas, com **capital inicial de R$ 1.000 em cada simulação**, slippage de um tick e validação de 30%.
 5. Formação dos candles históricos M1/M5 do vigente e conclusão.
 
-As mensagens permanecem visíveis e também são registradas em **Histórico**. Em falhas, **Retomar preparação inicial** reaproveita coletas e backtests concluídos. Após reiniciar o backend, preparações incompletas são retomadas automaticamente. Histórico ausente ou vazio é informado como falha.
-
 A preparação não chama a IA, não habilita ordens e não marca o calendário operacional como revisado. Os backtests usam o calendário nacional coletado e as sessões padrão/cadastradas; revise sessões especiais para interpretar esses resultados. Ao concluir, revise calendário e limites em **Configurações** antes de usar **Iniciar**. Instalações já configuradas não executam essa preparação automaticamente.
-
-Na preparação inicial, as consultas ao MT5 usam blocos de até uma hora; a coleta histórica manual mantém blocos de um minuto. `empty_intervals` conta blocos sem ticks, e `interval_seconds` informa sua duração. O contrato vigente pode ter um histórico extenso, e a corretora pode já ter removido o vencido. Nesses casos, a interface informa a etapa e o impedimento.
 
 ## Fluxo do EXPERT
 
