@@ -23,10 +23,17 @@ class StrategyParams(Model):
     timeframe: Literal[1, 5] = 5
     risk_pct: Decimal = Field(default=D("0.15"), gt=0, le=5)
     daily_pct: Decimal = Field(default=D("0.75"), gt=0, le=5)
-    max_contracts: int = Field(default=1, ge=1, le=100)
     stop_atr: Decimal = Field(default=D("1.5"), gt=0)
     target_r: Decimal = Field(default=D("2"), gt=0)
     algorithm: str = "trend"
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_contract_limit(cls, data):
+        # Existing strategy snapshots keep their original hash and parameters.
+        if isinstance(data, dict) and "max_contracts" in data:
+            return {key: value for key, value in data.items() if key != "max_contracts"}
+        return data
 
 
 class Signal(Model):

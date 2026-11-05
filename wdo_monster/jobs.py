@@ -11,9 +11,20 @@ from openai import OpenAI
 from .backtest import replay
 from .db import jb, jsonable
 from .holidays import collect_holidays
-from .models import SP, Contract, Proposal, Settings, SwitchChoice
+from .models import D, SP, Contract, Proposal, Settings, SwitchChoice
 
 log = logging.getLogger(__name__)
+
+
+def estimated_cost(model, usage, service_tier="default"):
+    # shortcut: preços Standard de 04/11/2026, revisar quando a OpenAI alterar a tabela.
+    rates = {"gpt-6-luna": ("0.10", "0.01", "0.50"), "gpt-6-astra": ("10", "1", "50")}
+    if model not in rates or service_tier not in (None, "default"):
+        return None
+    incoming, cached, outgoing = map(D, rates[model])
+    cached_tokens = usage.get("input_tokens_details", {}).get("cached_tokens", 0)
+    return ((usage["input_tokens"] - cached_tokens) * incoming + cached_tokens * cached
+            + usage["output_tokens"] * outgoing) / 1_000_000
 
 STRATEGY_CONTRACT = """Gere um módulo Python com função on_bar(context, state, params).
 context['bars'] é lista de candles FECHADOS: time_msc, open, high, low, close, volume.
@@ -38,6 +49,11 @@ class Jobs:
         self.last_scheduled = None
         row = store.one("SELECT value FROM app_config WHERE key='initial_setup'")
         self.initial_status = row["value"] if row else None
+        row = store.one("""INSERT INTO app_config(key,value)
+            SELECT 'expert_not_before', to_jsonb(COALESCE(min(created_at),now()) + interval '7 days')
+            FROM strategies WHERE true
+            ON CONFLICT(key) DO UPDATE SET value=app_config.value RETURNING value""")
+        self.expert_not_before = datetime.fromisoformat(row["value"])
         self.setup_running = False
         self.closed = False
         self.store.query(
@@ -193,12 +209,13 @@ class Jobs:
             "SELECT * FROM strategies WHERE status='approved' AND enabled ORDER BY id"
         )
         candles = self.store.query(
-            """SELECT timeframe,data FROM candles WHERE symbol=%s
+            """SELECT timeframe,data FROM candles WHERE symbol=%s AND (%s OR time_msc >= %s)
             ORDER BY time_msc DESC LIMIT 600""",
-            (self.core.settings.symbol,),
+            (self.core.settings.symbol, expert,
+             int(datetime.combine(datetime.now(SP).date(), time.min, SP).timestamp() * 1000)),
         )
         results = self.store.query("""SELECT strategy_id,strategy_hash,result FROM backtests
-            WHERE status='completed' ORDER BY created_at DESC LIMIT 10""")
+            WHERE status='completed' ORDER BY created_at DESC LIMIT 10""") if expert else []
         if not candles:
             raise ValueError("Sem candles coletados para análise")
         if self.core.collector.catching_up:
@@ -236,7 +253,7 @@ class Jobs:
             if expert
             else ("id", "family", "version", "name", "description", "params", "hash")
         )
-        return jsonable(
+        context = jsonable(
             dict(
                 symbol=self.core.settings.symbol,
                 strategies=[{k: s[k] for k in keys} for s in strategies],
@@ -254,12 +271,18 @@ class Jobs:
                 observed_at=datetime.now().astimezone().isoformat(),
             )
         )
+        if not expert:
+            del context["backtests"]
+            del context["account_day"]
+        return context
 
     def ai(self, kind, period=None):
         if kind not in ("switch", "expert"):
             raise ValueError("Tipo de análise inválido")
         if not self.api_key:
             raise ValueError("Configure WDO_OPENAI_API_KEY no .env")
+        if kind == "expert" and datetime.now(SP) < self.expert_not_before:
+            raise ValueError(f"EXPERT disponível após uma semana: {self.expert_not_before.astimezone(SP):%d/%m/%Y %H:%M}")
         period = period or "manual:" + uuid4().hex
         job_id = uuid4()
         model = "gpt-6-luna" if kind == "switch" else "gpt-6-astra"
@@ -284,7 +307,9 @@ class Jobs:
             prompt = (
                 (
                     "Escolha obrigatoriamente uma das versões aprovadas do catálogo fornecido: a mais "
-                    "compatível com o regime de mercado, risco e resultados disponíveis. "
+                    "compatível com o regime de mercado atual e os limites operacionais. "
+                    "Use somente os candles atuais para analisar o mercado. Não use backtests, "
+                    "rentabilidade histórica ou resultados passados como premissa de seleção. "
                     "Considere também o horário de atuação e os requisitos de cada estratégia. "
                     "Nunca retorne null nem deixe de escolher. Sua tarefa é selecionar a estratégia, "
                     "não detectar uma entrada. "
@@ -302,8 +327,16 @@ class Jobs:
             ) as client:
                 response = client.responses.parse(
                     model=model,
+                    service_tier="default",
                     input=[dict(role="system", content=prompt), dict(role="user", content=encoded)],
                     text_format=schema,
+                )
+            usage = getattr(response, "usage", None)
+            if usage is not None:
+                usage = usage.model_dump(mode="json")
+                self.store.query(
+                    "UPDATE ai_runs SET response_id=%s,usage=%s,estimated_cost_usd=%s WHERE id=%s",
+                    (response.id, jb(usage), estimated_cost(model, usage, response.service_tier), job_id),
                 )
             parsed = response.output_parsed
             if parsed is None:
@@ -356,6 +389,8 @@ class Jobs:
         if friday == now.date() and now.time() < time(17):
             friday -= timedelta(days=7)
         period = f"week:{friday}"
+        if datetime.combine(friday, time(17), SP) < self.expert_not_before:
+            return
         if not self.store.one("SELECT id FROM ai_runs WHERE kind='expert' AND period=%s", (period,)):
             self.ai("expert", period)
 

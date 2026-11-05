@@ -20,7 +20,7 @@ def setup():
         strategy_id=1, symbol="WDOZ26", start=start, end=start + timedelta(hours=8), slippage_ticks=0
     )
     contract = Contract(symbol="WDOZ26", tick_size="0.5", tick_value="5")
-    settings = Settings(calendar_valid_until=start.date())
+    settings = Settings(calendar_valid_until=start.date(), limits={"max_contracts": 1})
     strategy = dict(code=CODE, params=StrategyParams(timeframe=1, risk_pct="1").model_dump(mode="json"))
     return start, request, contract, settings, strategy
 
@@ -57,6 +57,18 @@ def test_tick_volume_is_not_assumed_unlimited():
     result = replay(data, strategy, request, contract, settings)
     assert result["trades"] == []
     assert result["quality"]["rejected_volume"] == 1
+
+
+@pytest.mark.parametrize("quantity", [2, 4])
+def test_replay_uses_configured_quantity_for_legacy_strategies(quantity):
+    start, request, contract, settings, strategy = setup()
+    settings.limits.max_contracts = quantity
+    strategy["params"]["max_contracts"] = 1
+    data = ticks(start, [(0, 5000), (60, 5000), (61, 5000), (62, 5002), (120, 5002)])
+    result = replay(data, strategy, request, contract, settings)
+    assert len(result["trades"]) == 1
+    assert result["trades"][0]["volume"] == quantity
+    assert result["profit"] == D(15) * quantity
 
 
 def test_end_with_open_position_is_incomplete():

@@ -25,11 +25,37 @@ def test_exact_daily_threshold_includes_open_loss():
     assert risk_hits(D(10000), D(10000), D(-75), params, limits) == (False, True)
 
 
-def test_size_rounds_down_and_obeys_remaining_budgets(contract):
-    p = StrategyParams(risk_pct="1", daily_pct="2", max_contracts=4)
-    assert size(D(10000), D(10000), D(0), p, Limits(), contract, D(5000), D(4997)) == 3
+def test_size_obeys_remaining_budgets_without_reducing_quantity(contract):
+    p = StrategyParams(risk_pct="1", daily_pct="2")
+    assert size(D(10000), D(10000), D(0), p, Limits(), contract, D(5000), D(4997)) == 0
+    assert size(D(10000), D(10000), D(0), p, Limits(max_contracts=3), contract, D(5000), D(4997)) == 3
     assert size(D(10000), D(9529), D(0), p, Limits(), contract, D(5000), D(4997)) == 0
     assert size(D(10000), D(10000), D(-180), p, Limits(), contract, D(5000), D(4997)) == 0
+
+
+@pytest.mark.parametrize("quantity", [1, 2, 4, 7])
+def test_size_uses_global_quantity_and_ignores_legacy_strategy_cap(contract, quantity):
+    contract.volume_max = D(10)
+    params = StrategyParams(max_contracts=1, risk_pct="1", daily_pct="2")
+    assert size(D(10000), D(10000), D(0), params, Limits(max_contracts=quantity),
+                contract, D(5000), D(4999)) == quantity
+    assert "max_contracts" not in params.model_dump()
+
+
+@pytest.mark.parametrize("changes", [dict(volume_max=D(3)), dict(volume_min=D(5)),
+                                      dict(volume_step=D(3))])
+def test_size_rejects_incompatible_broker_volume_instead_of_rounding(contract, changes):
+    contract = contract.model_copy(update=changes)
+    assert size(D(10000), D(10000), D(0), StrategyParams(risk_pct="1"), Limits(),
+                contract, D(5000), D(4999)) == 0
+
+
+def test_legacy_strategy_params_keep_validation_strict():
+    legacy = dict(max_contracts=1, risk_pct="2")
+    assert StrategyParams.model_validate(legacy).risk_pct == D(2)
+    assert legacy == dict(max_contracts=1, risk_pct="2")
+    with pytest.raises(ValidationError):
+        StrategyParams.model_validate(dict(max_contracts=1, unknown=1))
 
 
 def test_rounded_stops_are_outward_and_respect_minimum(contract):

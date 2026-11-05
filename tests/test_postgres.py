@@ -55,7 +55,7 @@ def test_migration_seed_idempotence_and_pending_never_executes(store):
     expected = {s["name"]: s for s in catalog}
     for row in rows:
         assert {k: row[k] for k in expected[row["name"]]} == expected[row["name"]]
-        assert row["params"]["max_contracts"] == 1
+        assert "max_contracts" not in row["params"]
     assert store.query("SELECT id FROM backtests") == []
     assert all(r["version"] == 1 and r["status"] == "approved" and r["approved_at"] for r in rows)
     assert all(r["hash"] == strategy_hash(r["code"], r["params"]) for r in rows)
@@ -79,6 +79,66 @@ def test_seed_preserves_existing_code_and_parameters(store):
         )
     store.seed()
     assert len(store.query("SELECT id FROM strategies")) == 7
+
+
+def test_operations_include_executions_and_rejections_without_duplicate_intents(store):
+    strategy = add(store)
+    sid = strategy["id"]
+    for account, comment, status in [(123, "filled", "confirmed"), (123, "refused", "rejected"),
+                                      (456, "other_account", "rejected")]:
+        store.query("""INSERT INTO order_intents(id,account,strategy_id,day,action,request,status,result)
+            VALUES (%s,%s,%s,current_date,'entry',%s,%s,%s)""",
+            (uuid4(), account, sid, jb(dict(comment=comment, symbol="WDOZ26", type=1, volume=1)),
+             status, jb(dict(comment="Recusada"))))
+    for ticket, entry, profit in [(1, 0, 0), (2, 1, 140)]:
+        store.query("INSERT INTO deals VALUES (123,%s,10,%s,now(),%s,%s)",
+                    (ticket, sid, profit, jb(dict(comment="filled" if entry == 0 else "tp",
+                        symbol="WDOZ26", entry=entry, type=1-entry, volume=1, price=5517))))
+    store.event("entry_blocked", dict(account=123, strategy_id=sid, side="sell", symbol="WDOZ26",
+                                      reason="Spread acima do limite"))
+    store.event("entry_blocked", dict(account=456, strategy_id=sid, reason="Outra conta"))
+    rows = store.operations(123)
+    assert len(rows) == 3
+    assert {r["status"] for r in rows} == {"Finalizada", "rejected", "blocked"}
+    assert sum(r["profit"] or 0 for r in rows) == 140
+    assert all(r["strategy_id"] == sid and r["strategy_name"] == "Teste" for r in rows)
+
+
+def test_finalized_operation_groups_partial_fills_and_waits_for_full_exit(store):
+    sid = add(store)["id"]
+    for ticket, entry, volume, price, profit in [(1, 0, 1, 5000, 0), (2, 0, 2, 5003, 0),
+                                                 (3, 1, 1, 5010, 80)]:
+        store.query("INSERT INTO deals VALUES (123,%s,10,%s,now(),%s,%s)",
+                    (ticket, sid, profit, jb(dict(symbol="WDOZ26", entry=entry, type=entry,
+                                                volume=volume, price=price))))
+    assert store.operations(123) == []
+    store.query("INSERT INTO deals VALUES (123,4,10,%s,now(),220,%s)",
+                (sid, jb(dict(symbol="WDOZ26", entry=1, type=1, volume=2, price=5013))))
+    rows = store.operations(123)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["status"] == "Finalizada" and row["ticket"] == "10"
+    assert D(row["volume"]) == 3 and D(row["price"]) == 5002 and D(row["exit_price"]) == 5012
+    assert row["profit"] == 300 and row["at"] <= row["exit_at"]
+
+
+def test_expert_installation_delay_is_persisted_across_restarts(store):
+    from wdo_monster.jobs import Jobs
+    store.seed()
+    created = store.one("SELECT min(created_at) AS at FROM strategies")["at"]
+    core = SimpleNamespace()
+    jobs = Jobs(store, core, "")
+    try:
+        assert jobs.expert_not_before == created + timedelta(days=7)
+        first = jobs.expert_not_before
+    finally:
+        jobs.close()
+    store.query("UPDATE strategies SET created_at=created_at + interval '1 day'")
+    restarted = Jobs(store, core, "")
+    try:
+        assert restarted.expert_not_before == first
+    finally:
+        restarted.close()
 
 
 def test_initial_setup_end_to_end_uses_real_storage_and_backtest_engine(store, monkeypatch):
@@ -272,8 +332,11 @@ def test_api_auth_pending_backtest_routes_and_review(store):
     )
     with TestClient(create_app(env, store, broker)) as client:
         assert client.get("/state").status_code == 401
+        assert client.get("/operations").status_code == 401
         headers = {"Authorization": "Bearer " + env.api_token.get_secret_value()}
         assert client.get("/health", headers=headers).json()["demo_only"]
+        assert client.get("/operations", headers=headers).json() == []
+        assert client.get("/ai", headers=headers).json() == []
         rows = client.get("/strategies", headers=headers).json()
         assert len(rows) == 7
         proposal = dict(
@@ -501,7 +564,7 @@ def test_partial_fill_is_recorded_once_and_owned_after_reconciliation(store, mon
         history=lambda *args: history,
     )
     core = Core(store, broker)
-    core.settings = Settings(confirmed_account=123)
+    core.settings = Settings(confirmed_account=123, limits={"max_contracts": 2})
     core.active = strategy
     core.runner = SimpleNamespace(filled=lambda *args: None, state={})
     core.contract = Contract(symbol="WDOZ26", tick_size="0.5", tick_value=5)
@@ -509,7 +572,7 @@ def test_partial_fill_is_recorded_once_and_owned_after_reconciliation(store, mon
     core._enter(
         Signal(side="buy", stop_distance=1, target_distance=2),
         tick,
-        StrategyParams.model_validate({**strategy["params"], "max_contracts": 2}),
+        StrategyParams.model_validate(strategy["params"]),
         now,
     )
     assert len(sent) == 1
@@ -532,7 +595,7 @@ def test_partial_fill_is_recorded_once_and_owned_after_reconciliation(store, mon
     core._enter(
         Signal(side="buy", stop_distance=1, target_distance=2),
         tick,
-        StrategyParams.model_validate({**strategy["params"], "max_contracts": 2}),
+        StrategyParams.model_validate(strategy["params"]),
         now,
     )
     assert len(sent) == 1

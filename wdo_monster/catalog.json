@@ -9,10 +9,9 @@
       "target_r": "1.25",
       "algorithm": "trend",
       "daily_pct": "2",
-      "timeframe": 5,
-      "max_contracts": 1
+      "timeframe": 5
     },
-    "hash": "57c2d1510c5865925d173b5027d48fc48e9082338a41d054d8a20ff0a0c71af8"
+    "hash": "db2966b6e3337a055de1fdf3ac1ef90926d5133e6e08ae99aa4bbac5273830da"
   },
   {
     "name": "Moderada — reversão",
@@ -24,10 +23,9 @@
       "target_r": "1.5",
       "algorithm": "bands",
       "daily_pct": "3",
-      "timeframe": 5,
-      "max_contracts": 1
+      "timeframe": 5
     },
-    "hash": "44e5e0921579ad04f52cf8d896834da0dbb26c5b6eb2c75162732d31b0bb134f"
+    "hash": "12dd159aa8034d81714bf658c58d05de8f6cb97f061430807585b83bf9c0ba91"
   },
   {
     "name": "Moderada — rompimento",
@@ -39,10 +37,9 @@
       "target_r": "2",
       "algorithm": "channel20",
       "daily_pct": "2",
-      "timeframe": 5,
-      "max_contracts": 1
+      "timeframe": 5
     },
-    "hash": "8f61bd14d16ea52d9115cfccfac3bc2ab1b654c851936cbbb74c08d8a1ab27bf"
+    "hash": "d8393bff0d7699645cf0bda5d298eb982fc9e0115b49ca0e240f986863f99dbe"
   },
   {
     "name": "Agressiva — abertura",
@@ -54,10 +51,9 @@
       "target_r": "2",
       "algorithm": "opening",
       "daily_pct": "2",
-      "timeframe": 1,
-      "max_contracts": 1
+      "timeframe": 1
     },
-    "hash": "a55b2333c4955d84311f5eac1b5c0a48f76c1f816fc3a7c506d685f3173a9e03"
+    "hash": "35496755f8030bc4d17e012e8b3fbd6109a657027cb6aa19f3de057fde590216"
   },
   {
     "name": "Agressiva — cruzamento",
@@ -69,10 +65,9 @@
       "target_r": "1",
       "algorithm": "cross",
       "daily_pct": "2",
-      "timeframe": 1,
-      "max_contracts": 1
+      "timeframe": 1
     },
-    "hash": "22537c442dff6eed0be0381d9ed03ec8336e64b1d68146353c70d17b22db715d"
+    "hash": "75167a5cfe4d6a357f6a29fb3f2782182ec22062e1375e678c5a71f0bef191e1"
   },
   {
     "name": "Muito agressiva — rompimento",
@@ -84,10 +79,9 @@
       "target_r": "1.5",
       "algorithm": "channel10",
       "daily_pct": "2",
-      "timeframe": 1,
-      "max_contracts": 1
+      "timeframe": 1
     },
-    "hash": "19d88f66036a305f4d88f204064d62a58000349fc0fa74a8be4e6859eee76802"
+    "hash": "43c265e5070afa9deeda26edda338ca4fddae21ff26cee373d41d51af8baaa1f"
   },
   {
     "name": "Rompimento seletivo M5",
@@ -99,9 +93,8 @@
       "target_r": "2",
       "algorithm": "confirmed_channel",
       "daily_pct": "2",
-      "timeframe": 5,
-      "max_contracts": 1
+      "timeframe": 5
     },
-    "hash": "7c48cf2edbe9ca990aacbecbadb31e82534a22ff326f5ae00398860070456de0"
+    "hash": "f3136fca45a6122c76c13b69c805436a53fe042b8d8fd64f48dbe0ab4592dfad"
   }
 ]

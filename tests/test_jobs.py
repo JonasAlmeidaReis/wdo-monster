@@ -43,6 +43,7 @@ def test_ai_requires_fresh_data_before_submitting(expert, count, age, catching_u
                     params={"timeframe": 1}, hash="test", code="test")
     candles = [dict(timeframe=1, data={"time_msc": last - i * 60_000}) for i in range(count)]
     job = object.__new__(Jobs)
+    job.expert_not_before = datetime(2026, 10, 1, tzinfo=SP)
     job.api_key = "test"
     job.core = SimpleNamespace(settings=Settings(symbol="WDOZ26"), day=None,
                                collector=SimpleNamespace(catching_up=catching_up))
@@ -62,6 +63,7 @@ def test_ai_requires_fresh_data_before_submitting(expert, count, age, catching_u
 
 def test_hourly_switch_recovers_missed_minute_without_duplicate_startup():
     job = object.__new__(Jobs)
+    job.expert_not_before = datetime(2026, 10, 1, tzinfo=SP)
     job.api_key, job.last_scheduled = "test", None
     now = datetime(2026, 11, 3, 10, 3, tzinfo=SP)
     job.core = SimpleNamespace(running=True, settings=Settings(calendar_valid_until=now.date()),
@@ -91,6 +93,7 @@ def test_hourly_switch_recovers_missed_minute_without_duplicate_startup():
 
 def test_switch_offers_all_strategies_after_ten_minutes_but_expert_still_requires_warmup(market_now):
     job = object.__new__(Jobs)
+    job.expert_not_before = datetime(2026, 10, 1, tzinfo=SP)
     job.core = SimpleNamespace(settings=Settings(symbol="WDOZ26"), day=None,
                                collector=SimpleNamespace(catching_up=False))
     stamp = int(market_now.timestamp() * 1000)
@@ -117,6 +120,7 @@ def test_switch_offers_all_strategies_after_ten_minutes_but_expert_still_require
 ])
 def test_switch_analysis_starts_ten_minutes_after_opening(hour, minute, opening, holiday, expected):
     job = object.__new__(Jobs)
+    job.expert_not_before = datetime(2026, 10, 1, tzinfo=SP)
     job.api_key, job.last_scheduled = "test", None
     now = datetime(2026, 11, 3, hour, minute, tzinfo=SP)
     day = now.date().isoformat()
@@ -133,6 +137,7 @@ def test_switch_analysis_starts_ten_minutes_after_opening(hour, minute, opening,
 def test_switch_retries_within_0910_when_tenth_candle_arrives():
     now = datetime(2026, 11, 3, 9, 10, tzinfo=SP)
     job = object.__new__(Jobs)
+    job.expert_not_before = datetime(2026, 10, 1, tzinfo=SP)
     job.api_key, job.last_scheduled = "test", None
     job.core = SimpleNamespace(running=True, settings=Settings(calendar_valid_until=now.date()),
                                bars={1: SimpleNamespace(closed=[])})
@@ -150,6 +155,7 @@ def test_switch_retries_within_0910_when_tenth_candle_arrives():
 
 def test_switch_does_not_use_yesterdays_candles_for_opening(market_now):
     job = object.__new__(Jobs)
+    job.expert_not_before = datetime(2026, 10, 1, tzinfo=SP)
     job.core = SimpleNamespace(settings=Settings(symbol="WDOZ26"),
                                collector=SimpleNamespace(catching_up=False))
     stamp = int(market_now.timestamp() * 1000)
@@ -202,6 +208,7 @@ def test_expert_persists_pending_without_automatically_backtesting(monkeypatch):
         return {"id": 99}
 
     job = object.__new__(Jobs)
+    job.expert_not_before = datetime(2026, 10, 1, tzinfo=SP)
     job.api_key = "test-key"
     job.store = SimpleNamespace(
         add_strategy=save,
@@ -245,6 +252,7 @@ def test_switch_applies_only_an_approved_strategy_from_the_supplied_catalog(
         calls.append(statement)
 
     job = object.__new__(Jobs)
+    job.expert_not_before = datetime(2026, 10, 1, tzinfo=SP)
     job.api_key = "test"
     job.store = SimpleNamespace(query=query, event=lambda *args: None)
     job.core = SimpleNamespace(switch=Mock(return_value=True))
@@ -267,3 +275,74 @@ def test_historical_collection_never_advances_live_checkpoint():
     jobs._collect("job", SimpleNamespace(symbol="WDOZ26", start=start, end=start + timedelta(minutes=2)))
     assert [call.args for call in jobs.store.ingest.call_args_list] == [("WDOZ26", [tick]), ("WDOZ26", [])]
     assert "status='completed'" in jobs.store.query.call_args.args[0]
+
+
+def test_switch_context_excludes_backtests_and_account_results(market_now):
+    job = object.__new__(Jobs)
+    job.core = SimpleNamespace(settings=Settings(symbol="WDOZ26"), day={"e0": "1000"},
+                               collector=SimpleNamespace(catching_up=False))
+    stamp = int(market_now.timestamp() * 1000)
+    strategy = dict(id=1, family="test", version=1, name="test", description="test",
+                    params={"timeframe": 1}, hash="test")
+    job.store = Mock()
+    job.store.query.side_effect = [[strategy], [
+        dict(timeframe=1, data={"time_msc": stamp - i * 60_000}) for i in range(1, 11)
+    ]]
+    context = job.context()
+    assert "backtests" not in context
+    assert "account_day" not in context
+    assert not any("FROM backtests" in call.args[0] for call in job.store.query.call_args_list)
+    query, args = job.store.query.call_args.args
+    assert "time_msc >=" in query and args[1] is False
+    assert datetime.fromtimestamp(args[2] / 1000, SP).date() == market_now.date()
+
+
+def test_expert_waits_a_week_for_manual_and_scheduled_runs(market_now):
+    job = object.__new__(Jobs)
+    job.api_key, job.last_scheduled = "test", None
+    job.expert_not_before = market_now + timedelta(days=7)
+    job.core = SimpleNamespace(running=False, settings=Settings(calendar_valid_until=market_now.date()),
+                               bars={1: SimpleNamespace(closed=[])})
+    job.store = Mock()
+    job.context = Mock()
+    job._submit = Mock()
+    with pytest.raises(ValueError, match="uma semana"):
+        job.ai("expert")
+    job.context.assert_not_called()
+    job.ai = Mock()
+    job.schedule(market_now)
+    job.ai.assert_not_called()
+    job.store.one.return_value = None
+    # A primeira sexta-feira após os sete dias; não recupera a semana anterior à instalação.
+    friday = datetime(2026, 11, 13, 17, tzinfo=SP)
+    job.schedule(friday - timedelta(seconds=1))
+    job.ai.assert_not_called()
+    job.schedule(friday)
+    job.ai.assert_called_once_with("expert", "week:2026-11-13")
+
+
+def test_ai_records_usage_even_when_switch_choice_is_rejected(monkeypatch):
+    from wdo_monster.jobs import estimated_cost
+    usage = dict(input_tokens=1000, input_tokens_details={"cached_tokens": 200}, output_tokens=100)
+    from decimal import Decimal
+    assert estimated_cost("gpt-6-luna", usage) == Decimal("0.000132")
+    assert estimated_cost("unknown", usage) is None
+    assert estimated_cost("gpt-6-luna", usage, "priority") is None
+    job = object.__new__(Jobs)
+    job.api_key, job.store = "test", Mock()
+    job.store.query.return_value = []
+    job.core = Mock()
+    client = Mock()
+    client.__enter__ = Mock(return_value=client)
+    client.__exit__ = Mock(return_value=False)
+    client.responses.parse.return_value = SimpleNamespace(id="resp_test", service_tier="default",
+        usage=SimpleNamespace(model_dump=lambda **kwargs: usage),
+        output_parsed=SwitchChoice(strategy_id=99, reason="teste"))
+    monkeypatch.setattr("wdo_monster.jobs.OpenAI", lambda **kwargs: client)
+    job._ai("job", "switch", "gpt-6-luna", toon_format.encode({"strategies": [{"id": 1}]}))
+    first = job.store.query.call_args_list[0]
+    assert "estimated_cost_usd" in first.args[0]
+    assert first.args[1][0] == "resp_test"
+    assert first.args[1][2] == estimated_cost("gpt-6-luna", usage)
+    assert "status='failed'" in job.store.query.call_args.args[0]
+    job.core.switch.assert_not_called()

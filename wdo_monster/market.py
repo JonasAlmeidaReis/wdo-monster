@@ -72,10 +72,15 @@ def size(
     loss = abs(entry - stop) * contract.point_value
     if loss <= 0 or budget <= 0:
         return D(0)
-    cap = min(D(params.max_contracts), D(limits.max_contracts), contract.volume_max)
-    volume = min(budget / loss, cap)
-    volume = (volume / contract.volume_step).to_integral_value(rounding=ROUND_FLOOR) * contract.volume_step
-    return volume if volume >= contract.volume_min else D(0)
+    volume = D(limits.max_contracts)
+    if (
+        volume < contract.volume_min
+        or volume > contract.volume_max
+        or volume % contract.volume_step != 0
+        or volume * loss > budget
+    ):
+        return D(0)
+    return volume
 
 
 def risk_hits(e0: D, equity: D, strategy_pnl: D, params: StrategyParams, limits: Limits):

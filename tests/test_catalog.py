@@ -20,7 +20,7 @@ def test_initial_catalog_has_seven_unique_strategies():
 def test_catalog_snapshots_have_valid_hash_and_execute(strategy):
     params = StrategyParams.model_validate(strategy['params']).model_dump(mode='json')
     assert strategy_hash(strategy['code'], params) == strategy['hash']
-    assert params['max_contracts'] == 1
+    assert 'max_contracts' not in params
     assert 'from wdo_monster' not in strategy['code']
     validate_code(strategy['code'])
     with Runner(strategy['code'], params) as runner:

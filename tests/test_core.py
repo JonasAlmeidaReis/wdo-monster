@@ -42,6 +42,24 @@ def test_initial_preparation_blocks_trading_until_completed(core):
     core.broker.guard.assert_not_called()
 
 
+@pytest.mark.parametrize("age,spread,reason", [(3000, "0.5", "desatualizada"),
+                                               (0, "10", "Spread")])
+def test_refused_signal_records_strategy_and_reason(core, age, spread, reason):
+    from wdo_monster.models import Contract, Signal, StrategyParams
+    now = datetime.now(SP)
+    core.active = {"id": 2}
+    core.contract = Contract(symbol="WDOZ26", tick_size="0.5", tick_value=5)
+    core.broker.guard.return_value = {"login": 123}
+    core.broker.quote.return_value = Tick(time_msc=int(now.timestamp() * 1000) - age,
+                                         bid="5000", ask=D("5000") + D(spread))
+    core._enter(Signal(side="sell", stop_distance=1, target_distance=2), None, StrategyParams(), now)
+    kind, data = core.store.event.call_args.args
+    assert kind == "entry_blocked"
+    assert data["strategy_id"] == 2 and data["account"] == 123 and data["side"] == "sell"
+    assert reason in data["reason"]
+    core.broker.send.assert_not_called()
+
+
 def test_temporary_disconnect_keeps_enabled_runner_but_discards_pending_signal(core):
     core.running = True
     core.runner = Mock()

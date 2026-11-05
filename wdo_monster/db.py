@@ -114,6 +114,46 @@ class Store:
     def event(self, kind, data):
         self.query("INSERT INTO events(kind,data) VALUES (%s,%s)", (kind, jb(data)))
 
+    def operations(self, account):
+        return self.query("""WITH activity AS (
+            SELECT min(d.at) FILTER (WHERE d.data->>'entry'='0') AS at,
+                max(d.at) FILTER (WHERE d.data->>'entry' IN ('1','3')) AS exit_at,
+                (array_agg(d.strategy_id ORDER BY d.at,d.ticket))[1] AS strategy_id,
+                (array_agg(d.data->>'symbol' ORDER BY d.at,d.ticket))[1] AS symbol,
+                'Finalizada' AS status,
+                (array_agg(d.data->>'type' ORDER BY d.at,d.ticket))[1] AS side,
+                (sum((d.data->>'volume')::numeric) FILTER (WHERE d.data->>'entry'='0'))::text AS volume,
+                trim_scale(sum((d.data->>'price')::numeric * (d.data->>'volume')::numeric)
+                    FILTER (WHERE d.data->>'entry'='0') /
+                    nullif(sum((d.data->>'volume')::numeric) FILTER (WHERE d.data->>'entry'='0'),0))::text AS price,
+                trim_scale(sum((d.data->>'price')::numeric * (d.data->>'volume')::numeric)
+                    FILTER (WHERE d.data->>'entry' IN ('1','3')) /
+                    nullif(sum((d.data->>'volume')::numeric) FILTER (WHERE d.data->>'entry' IN ('1','3')),0))::text AS exit_price,
+                sum(d.profit) AS profit,
+                COALESCE((array_agg(d.data->>'comment' ORDER BY d.at DESC,d.ticket DESC))[1],'') AS reason,
+                d.position_id::text AS ticket
+            FROM deals d WHERE d.account=%s AND d.strategy_id IS NOT NULL
+            GROUP BY d.position_id
+            HAVING sum((d.data->>'volume')::numeric) FILTER (WHERE d.data->>'entry'='0') > 0
+                AND sum((d.data->>'volume')::numeric) FILTER (WHERE d.data->>'entry' IN ('1','3'))
+                    >= sum((d.data->>'volume')::numeric) FILTER (WHERE d.data->>'entry'='0')
+            UNION ALL
+            SELECT i.created_at,NULL,i.strategy_id,i.request->>'symbol',i.status,i.request->>'type',
+                i.request->>'volume',i.request->>'price',NULL,NULL,
+                COALESCE(i.result->>'comment','Aguardando confirmação no histórico MT5'),i.id::text
+            FROM order_intents i WHERE i.account=%s AND i.status='rejected' AND NOT EXISTS (
+                SELECT 1 FROM deals d WHERE d.account=i.account AND (
+                    d.data->>'comment'=i.request->>'comment' OR
+                    (i.result->>'order' IS NOT NULL AND i.result->>'order'<>'0'
+                     AND d.data->>'order'=i.result->>'order')))
+            UNION ALL
+            SELECT e.at,NULL,(e.data->>'strategy_id')::bigint,e.data->>'symbol','blocked',
+                e.data->>'side',NULL,NULL,NULL,NULL,e.data->>'reason',e.id::text
+            FROM events e WHERE e.kind='entry_blocked' AND e.data->>'account'=%s
+        ) SELECT a.*,s.name AS strategy_name FROM activity a
+        LEFT JOIN strategies s ON s.id=a.strategy_id ORDER BY a.at DESC,a.ticket DESC LIMIT 200""",
+                          (account, account, str(account)))
+
     def seed(self):
         with self.pool.connection() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(924002)")

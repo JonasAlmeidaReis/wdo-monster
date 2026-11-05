@@ -253,13 +253,12 @@ def seed_code(seed):
 
 
 def seed_params(seed):
-    _, algorithm, timeframe, risk, daily, contracts, stop, target = seed
+    _, algorithm, timeframe, risk, daily, _, stop, target = seed
     return StrategyParams(
         algorithm=algorithm,
         timeframe=timeframe,
         risk_pct=risk,
         daily_pct=daily,
-        max_contracts=contracts,
         stop_atr=stop,
         target_r=target,
     )

@@ -153,7 +153,7 @@ def strategy_row():
                 params=StrategyParams().model_dump(mode="json"))
 
 
-@pytest.mark.parametrize("field", ["name", "description", "code", "timeframe", "risk", "daily", "contract_cap", "stop_atr", "target_r"])
+@pytest.mark.parametrize("field", ["name", "description", "code", "timeframe", "risk", "daily", "stop_atr", "target_r"])
 def test_save_requires_code_or_parameter_change_and_disables_on_revert(desktop_window, strategy_row, field):
     window = desktop_window
     assert not window.save_strategy_button.isEnabled()
@@ -185,6 +185,19 @@ def test_save_requires_code_or_parameter_change_and_disables_on_revert(desktop_w
     assert not window.save_strategy_button.isEnabled()
     window.save_version()
     window.network.sendCustomRequest.assert_not_called()
+
+
+def test_strategy_contract_quantity_is_only_configured_globally(desktop_window, strategy_row):
+    window = desktop_window
+    assert not hasattr(window, "contract_cap")
+    assert window.global_cap.value() == 4
+    window.show_strategies([dict(strategy_row, params={**strategy_row["params"], "max_contracts": 1})])
+    window.strategy_table.selectRow(0)
+    assert window.strategy_table.columnCount() == 6
+    window.request = Mock()
+    window.name.setText("Changed")
+    window.save_version()
+    assert "max_contracts" not in window.request.call_args.args[2]["params"]
 
 
 @pytest.mark.parametrize("failed,edit_during_request", [(False, False), (False, True), (True, False)])
@@ -593,7 +606,7 @@ def test_all_tables_toggle_row_selection_and_keep_it_cleared_on_refresh(desktop_
 def test_strategy_editor_requires_selection_and_locks_after_deselection(desktop_window, strategy_row):
     window = desktop_window
     inputs = (window.name, window.description, window.timeframe, window.risk, window.daily,
-              window.contract_cap, window.stop_atr, window.target_r, window.code)
+              window.stop_atr, window.target_r, window.code)
     assert all(not widget.isEnabled() for widget in inputs)
     window.show_strategies([strategy_row])
     window.strategy_table.selectRow(0)
@@ -668,12 +681,40 @@ def test_initial_setup_status_and_retry_are_visible(desktop_window):
     state = dict(connected=True, running=False, catching_up=False, positions=[])
     desktop_window.show_state(dict(state, initial_setup=dict(status="running", message="Etapa 2/5 — Coletando")))
     assert "Etapa 2/5" in desktop_window.setup_status.text()
+    assert not desktop_window.setup_status.isHidden()
     assert desktop_window.setup_retry.isHidden()
     desktop_window.show_state(dict(state, initial_setup=dict(status="failed", message="Histórico indisponível")))
+    assert not desktop_window.setup_status.isHidden()
     assert not desktop_window.setup_retry.isHidden()
     desktop_window.show_state(dict(state, initial_setup=dict(status="completed", message="Concluído")))
+    assert desktop_window.setup_status.isHidden()
     assert desktop_window.setup_retry.isHidden()
     assert desktop_window.request.call_count == 2
+
+
+def test_operation_activity_and_ai_costs_are_visible(desktop_window):
+    window = desktop_window
+    window.show_operations([dict(at="2026-11-04T15:55:01+00:00", exit_at="2026-11-04T16:40:00+00:00", strategy_id=2,
+        strategy_name="Reversão", symbol="WDOZ26", status="Finalizada", side="1",
+        volume="1", price="5517", exit_price="5503", profit="140", reason="Alvo", ticket="123"),
+        dict(at="2026-11-04T16:40:00+00:00", exit_at=None, strategy_id=2, strategy_name="Reversão",
+        symbol="WDOZ26", status="blocked", side="sell", volume=None, price=None,
+        exit_price=None, profit=None, reason="Spread acima do limite", ticket="456")])
+    assert window.operations.rowCount() == 2
+    assert window.operations.item(0, 0).text() == "04/11/2026 12:55:01"
+    assert window.operations.item(0, 1).text() == "04/11/2026 13:40:00"
+    assert window.operations.item(0, 2).text() == "2 · Reversão"
+    assert window.operations.item(0, 5).text() == "Venda"
+    assert window.operations.item(0, 8).text() == "5503"
+    assert window.operations.item(0, 9).text() == "R$ 140,00"
+    assert window.operations.item(1, 4).text() == "Recusada pelo CORE"
+    assert "Spread" in window.operations.item(1, 10).text()
+    assert set(window.metrics) == {"equity", "symbol", "strategy", "positions"}
+    window.show_analyses([dict(created_at="2026-11-04", kind="switch", status="completed",
+        output={}, error=None, estimated_cost_usd="0.000132"),
+        dict(created_at="2026-11-03", kind="expert", status="completed", output={}, error=None)])
+    assert window.ai_table.item(0, 3).text() == "US$ 0.000132"
+    assert window.ai_table.item(1, 3).text() == "Não disponível"
 
 
 def test_technical_block_is_not_shown_as_manual_pause(desktop_window):

@@ -168,9 +168,14 @@ def create_app(env, store=None, broker=None):
     @app.get("/ai", dependencies=[Depends(auth)])
     def analyses():
         return jsonable(
-            app.state.store.query("""SELECT id,kind,period,status,model,output,error,created_at
+            app.state.store.query("""SELECT id,kind,period,status,model,output,error,created_at,
+            response_id,usage,estimated_cost_usd
             FROM ai_runs ORDER BY created_at DESC LIMIT 100""")
         )
+
+    @app.get("/operations", dependencies=[Depends(auth)])
+    def operations():
+        return jsonable(app.state.store.operations(app.state.core.settings.confirmed_account))
 
     @app.get("/events", dependencies=[Depends(auth)])
     def events(after: int = 0):

@@ -56,7 +56,7 @@ A preparação não chama a IA, não habilita ordens e não marca o calendário 
 
 ## Fluxo do EXPERT
 
-O EXPERT roda semanalmente após sexta-feira às 17h e recupera uma execução perdida na próxima sessão da aplicação. Também pode ser acionado pela tela.
+Em instalações novas, o EXPERT aguarda sete dias corridos desde a criação inicial do catálogo. A data fica persistida e não reinicia ao abrir o backend. Depois desse prazo, roda semanalmente após sexta-feira às 17h e recupera uma execução elegível perdida na próxima sessão da aplicação. O acionamento pela tela também respeita os sete dias; semanas anteriores ao prazo inicial não são recuperadas. Propostas já existentes são preservadas.
 
 1. Gera código Python e o salva no **mesmo cadastro de estratégias**, com status **pendente**.
 2. Você seleciona a proposta e usa **Rodar backtest normal**.
@@ -100,15 +100,17 @@ Use biblioteca padrão, `numpy` ou indicadores de `wdo_monster.strategies`. O pr
 ## Operação e risco
 
 - Uma estratégia ativa e uma posição por vez. Conta real é recusada na conexão e novamente antes de cada envio.
+- A tabela **Operações finalizadas**, na tela **Operação**, mostra os últimos 200 registros de operações encerradas e recusas da conta configurada. Cada operação ocupa uma linha, com estratégia, direção, horários e preços de entrada e saída, resultado total e motivo. Execuções parciais são agrupadas por posição, com preços médios ponderados pelo volume; a operação aparece somente após a saída completa. Recusas anteriores que não foram registradas não podem ser reconstruídas.
+- O SWITCH analisa somente candles da sessão atual, características das estratégias aprovadas e limites operacionais. Não recebe backtests nem resultados da conta como premissa de seleção; backtests continuam disponíveis ao EXPERT.
 - Entradas: 09:15–16:45; zeragem: 17:00, horário de São Paulo, limitada pela sessão cadastrada.
 - SWITCH apenas indica. Com posição, pendência ou envio incerto, o CORE recusa e registra; não reaplica a indicação depois.
 - Patrimônio inicial diário (`E0`) vem de `equity` no MT5, antes das primeiras operações. É persistido e não muda ao reiniciar.
 - Perda diária global padrão: 5% de `E0`, considerando patrimônio atual e resultado em aberto. A interface permite reduzir esse percentual, sem ultrapassar 5%.
-- Cada estratégia tem risco por entrada, perda diária e máximo de contratos; o global sempre prevalece.
+- Cada estratégia tem risco por entrada e perda diária; a quantidade de contratos por operação vem de Configurações.
 - Limite global: cancela ordens do robô, tenta zerar posições do robô e bloqueia o dia. Limite individual bloqueia a família da estratégia.
 - Depósitos, saques, alterações externas e posições inesperadas bloqueiam novas entradas para reconciliação, preservando a habilitação do motor. Não use operações manuais ou outros robôs nesta conta.
 - Reiniciar ou editar limites não remove bloqueio diário. Ampliações exigem pausa e ausência de exposição.
-- O dimensionamento usa tick size/value e volume do contrato fornecidos pelo MT5. Orçamento inferior a um contrato resulta em nenhuma ordem.
+- A quantidade de contratos por operação é definida somente em Configurações e vale para todas as estratégias e backtests. A entrada usa a quantidade inteira configurada; se ela exceder o orçamento de risco ou não atender aos limites de volume do MT5, nenhuma ordem é enviada.
 
 O patrimônio MT5 é utilizado como recebido. Débitos já efetivados pela corretora continuam refletidos nele; o projeto não calcula ou desconta custos por conta própria.
 

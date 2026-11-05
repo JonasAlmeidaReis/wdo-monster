@@ -199,7 +199,7 @@ class Window(QMainWindow):
         self._history_tab()
         for signal in [self.name.textChanged, self.description.textChanged, self.code.textChanged,
                        self.timeframe.currentTextChanged, self.risk.valueChanged,
-                       self.daily.valueChanged, self.contract_cap.valueChanged, self.stop_atr.valueChanged,
+                       self.daily.valueChanged, self.stop_atr.valueChanged,
                        self.target_r.valueChanged]:
             signal.connect(self.update_action_buttons)
         self.update_action_buttons()
@@ -247,13 +247,13 @@ class Window(QMainWindow):
     def strategy_values(self):
         return (self.name.text(), self.description.text(), self.code.toPlainText(),
                 self.timeframe.currentText(), self.risk.value(), self.daily.value(),
-                self.contract_cap.value(), self.stop_atr.value(), self.target_r.value())
+                self.stop_atr.value(), self.target_r.value())
 
     def update_action_buttons(self):
         selected = bool(self.selected(self.strategy_table))
         self.strategy_backtest_button.setEnabled(selected)
         for widget in (self.name, self.description, self.timeframe, self.risk, self.daily,
-                       self.contract_cap, self.stop_atr, self.target_r, self.code):
+                       self.stop_atr, self.target_r, self.code):
             widget.setEnabled(selected)
         self.expert_backtest_button.setEnabled(bool(self.selected(self.expert_table)))
         self.save_strategy_button.setEnabled(
@@ -515,11 +515,17 @@ class Window(QMainWindow):
             ["Ticket", "Contrato", "Direção", "Volume", "Entrada", "Stop", "Alvo", "Resultado"], layout,
             "Posições abertas"
         )
+        self.positions.setMaximumHeight(190)
+        self.operations = self.table(
+            ["Entrada em", "Saída em", "Estratégia", "Contrato", "Status", "Direção", "Volume",
+             "Preço de entrada", "Preço de saída", "Resultado", "Motivo / posição"],
+            layout, "Operações finalizadas"
+        )
 
     def _strategy_tab(self):
         _, layout = self.page("Estratégias")
         self.strategy_table = self.table(
-            ["ID", "Nome", "Versão", "Status", "Risco %", "Limite diário %", "Contratos"], layout,
+            ["ID", "Nome", "Versão", "Status", "Risco %", "Limite diário %"], layout,
             "Catálogo de estratégias"
         )
         self.strategy_table.itemSelectionChanged.connect(self.select_strategy)
@@ -533,8 +539,6 @@ class Window(QMainWindow):
         self.timeframe.addItems(["1", "5"])
         self.risk = self.decimal(0.01, 5, 0.15)
         self.daily = self.decimal(0.01, 5, 0.75)
-        self.contract_cap = QSpinBox()
-        self.contract_cap.setRange(1, 100)
         self.stop_atr = self.decimal(0.01, 100, 1.5)
         self.target_r = self.decimal(0.01, 100, 2)
         self.fields(editor, [
@@ -543,7 +547,6 @@ class Window(QMainWindow):
             ("Candles (min)", self.timeframe),
             ("Risco por operação (%)", self.risk),
             ("Perda diária (%)", self.daily),
-            ("Máximo de contratos", self.contract_cap),
             ("Stop ATR", self.stop_atr),
             ("Alvo R", self.target_r),
         ])
@@ -696,7 +699,7 @@ class Window(QMainWindow):
         self.fields(account_card, [
             ("Contrato WDO", self.symbol),
             ("Perda global diária (%)", self.global_daily),
-            ("Máximo global de contratos", self.global_cap),
+            ("Quantidade de contratos por operação", self.global_cap),
             ("Spread máximo (ticks)", self.spread),
             ("Calendário revisado até", self.calendar_until),
         ])
@@ -724,8 +727,10 @@ class Window(QMainWindow):
                                   "Eventos da operação")
         analyses = QHBoxLayout()
         layout.addLayout(analyses)
-        self.ai_table = self.table(["Data", "Análise", "Status", "Resultado / erro"], analyses,
+        self.ai_table = self.table(["Data", "Análise", "Status", "Custo estimado · US$", "Resultado / erro"], analyses,
                                    "Análises de inteligência artificial")
+        self.ai_table.setToolTip("Estimativa por tokens e preços Standard de 04/11/2026; não é a cobrança oficial. "
+                                 "Análises antigas e falhas sem consumo informado aparecem como Não disponível.")
         self.collection_table = self.table(["Data", "Coleta histórica", "Status", "Resultado / erro"], analyses,
                                            "Coletas de dados históricos")
 
@@ -734,6 +739,7 @@ class Window(QMainWindow):
         self.request("GET", "/strategies", callback=self.show_strategies, quiet=True)
         self.request("GET", "/backtests", callback=self.show_backtests, quiet=True)
         self.request("GET", "/contracts", callback=self.show_contracts, quiet=True)
+        self.request("GET", "/operations", callback=self.show_operations, quiet=True)
         self.request(
             "GET",
             "/collections",
@@ -762,18 +768,7 @@ class Window(QMainWindow):
         self.request(
             "GET",
             "/ai",
-            callback=lambda rows: self.fill_table(
-                self.ai_table,
-                [
-                    [
-                        r["created_at"],
-                        r["kind"],
-                        r["status"],
-                        json.dumps(r["output"] or r["error"], ensure_ascii=False),
-                    ]
-                    for r in rows
-                ],
-            ),
+            callback=self.show_analyses,
             quiet=True,
         )
         if not self.settings:
@@ -786,10 +781,48 @@ class Window(QMainWindow):
     def _event(self, message):
         self.show_state(json.loads(message)["state"])
 
+    def show_operations(self, rows):
+        statuses = {"rejected": "Recusada", "blocked": "Recusada pelo CORE"}
+        sorting = self.operations.isSortingEnabled()
+        self.operations.setSortingEnabled(False)
+        self.fill_table(self.operations, [
+            [datetime.fromisoformat(r["at"]).astimezone(SP).strftime("%d/%m/%Y %H:%M:%S"),
+             datetime.fromisoformat(r["exit_at"]).astimezone(SP).strftime("%d/%m/%Y %H:%M:%S")
+             if r["exit_at"] else "—",
+             f"{r['strategy_id']} · {r['strategy_name']}" if r["strategy_id"] else "Não identificada",
+             r["symbol"] or "—", statuses.get(r["status"], r["status"]),
+             {"0": "Compra", "1": "Venda", "buy": "Compra", "sell": "Venda"}.get(r["side"], "—"),
+             r["volume"] or "—", r["price"] or "—", r["exit_price"] or "—", brl(r["profit"]),
+             f"{r['reason']} · {r['ticket']}"] for r in rows
+        ])
+        for index, row in enumerate(rows):
+            self.operations.item(index, 0).setData(Qt.ItemDataRole.UserRole,
+                                                  datetime.fromisoformat(row["at"]).timestamp())
+            if row["exit_at"]:
+                self.operations.item(index, 1).setData(Qt.ItemDataRole.UserRole,
+                                                      datetime.fromisoformat(row["exit_at"]).timestamp())
+            for column, key in [(6, "volume"), (7, "price"), (8, "exit_price"), (9, "profit")]:
+                if row[key] is not None:
+                    self.operations.item(index, column).setData(Qt.ItemDataRole.UserRole, Decimal(str(row[key])))
+        self.operations.setSortingEnabled(sorting)
+
+    def show_analyses(self, rows):
+        sorting = self.ai_table.isSortingEnabled()
+        self.ai_table.setSortingEnabled(False)
+        self.fill_table(self.ai_table, [
+            [r["created_at"], r["kind"], r["status"],
+             f"US$ {Decimal(str(r['estimated_cost_usd'])):.6f}" if r.get("estimated_cost_usd") is not None
+             else "Não disponível", json.dumps(r["output"] or r["error"], ensure_ascii=False)] for r in rows
+        ])
+        for index, row in enumerate(rows):
+            if row.get("estimated_cost_usd") is not None:
+                self.ai_table.item(index, 3).setData(Qt.ItemDataRole.UserRole, Decimal(str(row["estimated_cost_usd"])))
+        self.ai_table.setSortingEnabled(sorting)
+
     def show_state(self, state):
         setup = state.get("initial_setup") or {}
         self.setup_status.setText(setup.get("message", ""))
-        self.setup_status.setVisible(bool(setup))
+        self.setup_status.setVisible(bool(setup) and setup.get("status") != "completed")
         self.setup_retry.setVisible(setup.get("status") == "failed")
         if setup.get("status") != self.setup_phase:
             self.setup_phase = setup.get("status")
@@ -859,7 +892,6 @@ class Window(QMainWindow):
                     r["status"],
                     r["params"]["risk_pct"],
                     r["params"]["daily_pct"],
-                    r["params"]["max_contracts"],
                 ]
                 for r in rows
             ],
@@ -902,7 +934,6 @@ class Window(QMainWindow):
             (self.target_r, "target_r"),
         ]:
             widget.setValue(float(p[key]))
-        self.contract_cap.setValue(p["max_contracts"])
         self.strategy_baseline = self.strategy_values()
         self.update_action_buttons()
 
@@ -913,11 +944,11 @@ class Window(QMainWindow):
             return
         parent = self.loaded_strategy
         params = dict(parent["params"]) if parent else {"algorithm": "custom"}
+        params.pop("max_contracts", None)
         params.update(
             timeframe=int(self.timeframe.currentText()),
             risk_pct=str(self.risk.value()),
             daily_pct=str(self.daily.value()),
-            max_contracts=self.contract_cap.value(),
             stop_atr=str(self.stop_atr.value()),
             target_r=str(self.target_r.value()),
         )

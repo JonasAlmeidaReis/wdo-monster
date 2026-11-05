@@ -648,21 +648,32 @@ class Core:
                     )
 
     def _enter(self, signal, tick, params, now):
+        def blocked(reason):
+            self.audit("entry_blocked", dict(account=self.settings.confirmed_account,
+                       strategy_id=self.active["id"], symbol=self.contract.symbol,
+                       side=signal.side, reason=reason))
+
         if self.journal_corrupt or self.entry_block:
+            if signal is not None:
+                blocked(self.entry_block or "Diário emergencial corrompido")
             return
         account = self.broker.guard(self.settings.confirmed_account)
         if self.broker.positions() or self.broker.orders() or self.emergency_uncertain:
+            blocked("Posição aberta, ordem pendente ou envio incerto")
             return
         if self.store.one(
             """SELECT id FROM order_intents WHERE account=%s
             AND status IN ('prepared','sent','uncertain') LIMIT 1""",
             (account["login"],),
         ):
+            blocked("Envio sem reconciliação")
             return
         quote = self.broker.quote(self.contract.symbol)
         if abs(now.timestamp() * 1000 - quote.time_msc) > 2000 or quote.bid <= 0 or quote.ask < quote.bid:
+            blocked("Cotação inválida ou desatualizada")
             return
         if quote.ask - quote.bid > self.contract.tick_size * self.settings.limits.max_spread_ticks:
+            blocked("Spread acima do limite")
             return
         entry = quote.ask if signal.side == "buy" else quote.bid
         stop, target = prices(signal, entry, self.contract)
@@ -678,7 +689,7 @@ class Core:
             stop,
         )
         if volume <= 0:
-            self.audit("entry_blocked", dict(reason="Orçamento insuficiente para um contrato"))
+            blocked("Quantidade configurada incompatível com o orçamento de risco ou os limites do contrato")
             return
         request = self.broker.entry_request(self.contract, signal, volume, stop, target, "", entry)
         result = self._send(request, "entry", self.active["id"])
