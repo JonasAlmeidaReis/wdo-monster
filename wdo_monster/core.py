@@ -221,7 +221,8 @@ class Core:
             now = datetime.now(SP)
             account = self.broker.guard(self.settings.confirmed_account)
             self.store.lock_account(self.settings.confirmed_account)
-            if not self.settings.symbol or not self.settings.session(now.date()):
+            session = self.settings.session(now.date())
+            if not self.settings.symbol or not session:
                 raise ValueError("Configure contrato e calendário válido para hoje")
             if self.emergency_uncertain or self.store.one(
                 """SELECT id FROM order_intents
@@ -233,14 +234,17 @@ class Core:
                 raise ValueError("Retome somente sem posições ou pendências")
             self.contract = self.broker.contract(self.settings.symbol)
             self.store.contract(self.contract)
-            self._ensure_day(now, account, [])
-            if self.day["blocked"]:
-                raise ValueError("Limite global bloqueado até a próxima sessão")
+            if now.time() < session[2]:
+                self._ensure_day(now, account, [])
+                if self.day["blocked"]:
+                    raise ValueError("Limite global bloqueado até a próxima sessão")
             self._sync(now, account)
             if self.active and self.runner is None:
                 self.runner = self._prepare_runner(self.active)
             self.running = True
             self.error = "Aguardando coleta e recomendação do SWITCH" if not self.active else ""
+            if now.time() >= session[2]:
+                self.error = "Motor habilitado; aguardando a próxima sessão"
             self.audit("operation_started", dict(account=self.settings.confirmed_account))
 
     def pause(self):
@@ -388,6 +392,13 @@ class Core:
                 (account["login"],),
             )
         }
+        # A confirmed opening order identifies its position even before deal history catches up.
+        for intent in intents:
+            result = intent["result"] or {}
+            if (intent["status"] == "confirmed" and intent["action"] == "entry"
+                    and result.get("retcode") in (10009, 10010) and result.get("order")
+                    and intent["strategy_id"]):
+                owners.setdefault(result["order"], intent["strategy_id"])
         for deal in deals:
             intent = comment_map.get(deal.get("comment"))
             if not intent:
@@ -521,6 +532,9 @@ class Core:
             self.journal("risk", day=stamp)
 
     def _protect(self, now, account, owners, history):
+        session = self.settings.session(now.date())
+        if (not session or now.time() >= session[2]) and not self.position_cache and not self.order_cache:
+            return
         self._ensure_day(now, account, self.position_cache)
         e0, equity = self.day["e0"], D(str(account["equity"]))
         transfers = [

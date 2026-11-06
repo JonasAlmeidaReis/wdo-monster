@@ -42,6 +42,53 @@ def test_initial_preparation_blocks_trading_until_completed(core):
     core.broker.guard.assert_not_called()
 
 
+@pytest.mark.parametrize("hour", [12, 22])
+def test_enable_after_close_defers_daily_base_until_next_session(core, monkeypatch, hour):
+    now = datetime(2026, 11, 4, hour, tzinfo=SP)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr("wdo_monster.core.datetime", Clock)
+    core.settings.symbol = "WDOZ26"
+    core.settings.calendar_valid_until = now.date() + timedelta(days=1)
+    core.configure = Mock()
+    core.broker.guard.return_value = {"login": 123, "equity": 10000}
+    core.broker.history.return_value = [{"type": 0}]
+    core._sync = Mock(return_value=({}, []))
+
+    if hour == 12:
+        with pytest.raises(ValueError, match="Base diária ausente"):
+            core.enable()
+        assert not core.running
+        return
+
+    core.enable()
+    core._protect(now, core.broker.guard.return_value, {}, [])
+    assert core.running
+    assert core.day is None
+    core.broker.history.assert_not_called()
+    now = now.replace(day=5, hour=9)
+    core.broker.history.return_value = []
+    core.store.one.side_effect = [None, {"e0": D(10000), "blocked": False, "captured_at": now}]
+    core._protect(now, core.broker.guard.return_value, {}, [])
+    assert core.day["e0"] == 10000
+    assert core.running
+
+
+@pytest.mark.parametrize("exposure", ["position_cache", "order_cache"])
+def test_after_close_still_checks_risk_with_exposure(core, exposure):
+    now = datetime(2026, 11, 4, 22, tzinfo=SP)
+    core.settings.calendar_valid_until = now.date()
+    setattr(core, exposure, [{"magic": MAGIC}])
+    core._ensure_day = Mock(side_effect=ValueError("Base diária ausente"))
+    with pytest.raises(ValueError, match="Base diária ausente"):
+        core._protect(now, {}, {}, [])
+    core._ensure_day.assert_called_once()
+
+
 @pytest.mark.parametrize("age,spread,reason", [(3000, "0.5", "desatualizada"),
                                                (0, "10", "Spread")])
 def test_refused_signal_records_strategy_and_reason(core, age, spread, reason):
@@ -136,6 +183,57 @@ def test_successful_preflight_clears_error_without_manual_start(core, monkeypatc
     core.pause()
     core.step()
     assert not core.running
+
+
+@pytest.mark.parametrize("sl,tp,status,action,order,retcode,protected", [
+    (5495.5, 5527, "confirmed", "entry", 99, 10009, True),
+    (5495.5, 5527, "confirmed", "entry", 99, 10010, True),
+    (0, 5527, "confirmed", "entry", 99, 10009, False),
+    (5495.5, 0, "confirmed", "entry", 99, 10009, False),
+    (5495.5, 5527, "confirmed", "entry", 100, 10009, False),
+    (5495.5, 5527, "uncertain", "entry", 99, 10012, False),
+    (5495.5, 5527, "sent", "entry", 99, 10008, False),
+    (5495.5, 5527, "rejected", "entry", 99, 10013, False),
+    (5495.5, 5527, "confirmed", "close", 99, 10009, False),
+])
+def test_position_identified_by_confirmed_entry_before_deal_history_arrives(
+    core, monkeypatch, sl, tp, status, action, order, retcode, protected
+):
+    now = datetime(2026, 11, 5, 12, 20, 0, 700000, tzinfo=SP)
+    monkeypatch.setattr("wdo_monster.core.datetime", SimpleNamespace(
+        now=lambda tz: now, combine=datetime.combine
+    ))
+    monkeypatch.setattr("wdo_monster.core.rollover_due", lambda *args: False)
+    core.settings.symbol = "WDOZ26"
+    core.settings.calendar_valid_until = now.date()
+    core.active = dict(id=3, family="family", params={})
+    core.running = True
+    core.broker.guard.return_value = {"login": 123}
+    # The position is visible before its deal falls within the history query's end time.
+    core.broker.positions.return_value = [dict(
+        identifier=99, ticket=101, magic=MAGIC, sl=sl, tp=tp, time_msc=int(now.timestamp() * 1000) + 422
+    )]
+    intent = dict(status=status, action=action, strategy_id=3, created_at=now,
+                  request={"comment": "wdo:entry"}, result={"order": order, "retcode": retcode})
+    core.store.query.side_effect = lambda statement, args=(): (
+        [intent] if statement.startswith("SELECT * FROM order_intents") else []
+    )
+    core.broker.history.return_value = []
+    core.broker.history_orders.return_value = []
+    core._protect = Mock()
+    core._flatten = Mock()
+    core.contract = SimpleNamespace(symbol="WDOZ26", expiration=None)
+    core.collector = Mock(symbol="WDOZ26")
+    core.collector.step.return_value = []
+    if protected:
+        core.step()
+        core._flatten.assert_not_called()
+        assert core._protect.call_args.args[2] == {99: 3}
+        assert core.running
+    else:
+        with pytest.raises(ValueError, match="sem proteção ou identificação"):
+            core.step()
+        core._flatten.assert_called_once_with("Posição sem proteção ou identificação")
 
 
 @pytest.mark.parametrize("failure", ["guard", "order_calc_margin", "order_check", "margin"])

@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 from datetime import datetime, timedelta
+from importlib.resources import files
+import json
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -97,13 +99,14 @@ def test_switch_offers_all_strategies_after_ten_minutes_but_expert_still_require
     job.core = SimpleNamespace(settings=Settings(symbol="WDOZ26"), day=None,
                                collector=SimpleNamespace(catching_up=False))
     stamp = int(market_now.timestamp() * 1000)
-    strategies = [dict(id=period, family="test", version=1, name="test", description="test",
-                       params={"timeframe": period}, hash="test") for period in (1, 5)]
+    strategies = [dict(strategy, id=index, family="test", version=1) for index, strategy in enumerate(
+        json.loads(files("wdo_monster").joinpath("catalog.json").read_text(encoding="utf-8")), 1
+    )]
     candles = [dict(timeframe=1, data={"time_msc": stamp - i * 60_000}) for i in range(1, 11)]
     candles.append(dict(timeframe=5, data={"time_msc": stamp - 5 * 60_000}))
     job.store = Mock()
     job.store.query.side_effect = [strategies, candles, []]
-    assert [s["id"] for s in job.context()["strategies"]] == [1, 5]
+    assert [s["id"] for s in job.context()["strategies"]] == list(range(1, 8))
     job.store.query.side_effect = [strategies, candles, []]
     with pytest.raises(ValueError, match="EXPERT aguarda"):
         job.context(expert=True)
@@ -224,7 +227,9 @@ def test_expert_persists_pending_without_automatically_backtesting(monkeypatch):
     assert "status='completed'" in calls[1][1][0]
 
 
-@pytest.mark.parametrize("strategy_id,approved_id,applied", [(1, 1, True), (999, 1, False), (999, 999, False)])
+@pytest.mark.parametrize("strategy_id,approved_id,applied", [
+    (1, 1, True), (4, 4, True), (5, 5, True), (6, 6, True), (999, 1, False), (999, 999, False)
+])
 def test_switch_applies_only_an_approved_strategy_from_the_supplied_catalog(
     monkeypatch, strategy_id, approved_id, applied
 ):
@@ -232,11 +237,14 @@ def test_switch_applies_only_an_approved_strategy_from_the_supplied_catalog(
 
     class Client:
         def __init__(self, **kwargs):
-            self.responses = SimpleNamespace(
-                parse=lambda **kwargs: SimpleNamespace(
-                    output_parsed=SwitchChoice(strategy_id=strategy_id, reason="teste")
-                )
-            )
+            self.responses = SimpleNamespace(parse=self.parse)
+
+        def parse(self, **kwargs):
+            prompt = kwargs["input"][0]["content"]
+            assert "incluindo agressivas e muito agressivas" in prompt
+            assert "melhor alternativa de outro timeframe" in prompt
+            assert "Não altere parâmetros nem limites" in prompt
+            return SimpleNamespace(output_parsed=SwitchChoice(strategy_id=strategy_id, reason="teste"))
 
         def __enter__(self):
             return self
@@ -256,9 +264,10 @@ def test_switch_applies_only_an_approved_strategy_from_the_supplied_catalog(
     job.api_key = "test"
     job.store = SimpleNamespace(query=query, event=lambda *args: None)
     job.core = SimpleNamespace(switch=Mock(return_value=True))
-    job._ai(uuid4(), "switch", "gpt-6-luna", toon_format.encode({"strategies": [{"id": 1}]}))
+    supplied_id = strategy_id if applied else 1
+    job._ai(uuid4(), "switch", "gpt-6-luna", toon_format.encode({"strategies": [{"id": supplied_id}]}))
     if applied:
-        job.core.switch.assert_called_once_with(1, "teste")
+        job.core.switch.assert_called_once_with(strategy_id, "teste")
         assert "status='completed'" in calls[0]
     else:
         job.core.switch.assert_not_called()

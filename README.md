@@ -102,6 +102,7 @@ Use biblioteca padrão, `numpy` ou indicadores de `wdo_monster.strategies`. O pr
 - Uma estratégia ativa e uma posição por vez. Conta real é recusada na conexão e novamente antes de cada envio.
 - A tabela **Operações finalizadas**, na tela **Operação**, mostra os últimos 200 registros de operações encerradas e recusas da conta configurada. Cada operação ocupa uma linha, com estratégia, direção, horários e preços de entrada e saída, resultado total e motivo. Execuções parciais são agrupadas por posição, com preços médios ponderados pelo volume; a operação aparece somente após a saída completa. Recusas anteriores que não foram registradas não podem ser reconstruídas.
 - O SWITCH analisa somente candles da sessão atual, características das estratégias aprovadas e limites operacionais. Não recebe backtests nem resultados da conta como premissa de seleção; backtests continuam disponíveis ao EXPERT.
+- O SWITCH compara todo o catálogo, incluindo as agressivas M1, sem favorecer os nomes de perfil. A justificativa deve comparar a escolha com a melhor alternativa de outro timeframe; a diversidade depende do mercado e das janelas de atuação.
 - Entradas: 09:15–16:45; zeragem: 17:00, horário de São Paulo, limitada pela sessão cadastrada.
 - SWITCH apenas indica. Com posição, pendência ou envio incerto, o CORE recusa e registra; não reaplica a indicação depois.
 - Patrimônio inicial diário (`E0`) vem de `equity` no MT5, antes das primeiras operações. É persistido e não muda ao reiniciar.
@@ -115,6 +116,8 @@ Use biblioteca padrão, `numpy` ou indicadores de `wdo_monster.strategies`. O pr
 O patrimônio MT5 é utilizado como recebido. Débitos já efetivados pela corretora continuam refletidos nele; o projeto não calcula ou desconta custos por conta própria.
 
 **Pausar entradas** mantém a gestão de posições. **Zerar e pausar** solicita encerramento. **Desligar motor** exige ausência de exposição. Fechar a interface mantém o backend ativo. Não encerre o backend/Windows com posição aberta; stops no servidor dependem do suporte e disponibilidade da corretora.
+
+Após o horário de zeragem, **Iniciar** permite deixar o motor habilitado, sem posições ou ordens pendentes, aguardando a próxima sessão. Nesse caso, não cria nem redefine a base de risco do dia encerrado; a base da nova data é verificada automaticamente, antes de permitir entradas. Mantenha o backend e o MT5 abertos e o Windows sem suspensão.
 
 Em falha de banco, novas entradas param. Encerramentos emergenciais usam um diário durável em `.local/emergency.jsonl`. Ordens incertas ficam bloqueadas até encontrar evidência no histórico do MT5; não há reenvio automático às cegas nem botão para apagar esse bloqueio. Guarde esse diário junto com o banco.
 
