@@ -874,6 +874,7 @@ class Core:
                 orders=self.order_cache,
                 day=self.day,
                 catching_up=self.collector.catching_up,
+                collection=self.collector.progress(int(datetime.now(SP).timestamp() * 1000)),
                 journal_corrupt=self.journal_corrupt,
                 tick=self.latest_tick.model_dump(mode="json") if self.latest_tick else None,
             )

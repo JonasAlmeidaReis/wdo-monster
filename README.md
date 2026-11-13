@@ -154,6 +154,8 @@ As migrações são versionadas e executadas no início. Ticks são particionado
 
 A coleta histórica grava ticks sem alterar o checkpoint da coleta ao vivo. Backtests mantêm o estado da estratégia entre dias, assim como a operação.
 
+Após um período desligado, a coleta ao vivo recupera os intervalos desde o último checkpoint. A aba **Operação** mostra o percentual do intervalo recuperado desde a retomada, o horário já consultado e o horário atual de destino, em São Paulo. Novas entradas aguardam a atualização; a gestão de posições continua. O percentual mede o intervalo consultado, incluindo períodos sem negócios, e não estima o tempo restante.
+
 O backend é único por banco e o CORE é único por conta. Os trabalhos de pesquisa usam fila local limitada; não há Redis, Celery ou serviços distribuídos.
 
 Referências: [MT5 Python](https://www.mql5.com/en/docs/python_metatrader5), [contrato WDO](https://www.b3.com.br/pt_br/produtos-e-servicos/negociacao/moedas/futuro-mini-de-taxa-de-cambio-de-reais-por-dolar-comercial.htm), [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs), [TOON Python](https://github.com/toon-format/toon-python).

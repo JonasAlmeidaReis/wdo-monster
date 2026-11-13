@@ -35,6 +35,16 @@ def sending_broker():
     return broker
 
 
+def test_status_exposes_collection_progress(core):
+    core.store.one.return_value = {"time_msc": int(datetime.now(SP).timestamp() * 1000) - 120000}
+    core.collector.select("WDOZ26")
+    state = core.status()
+    assert state["catching_up"]
+    assert state["collection"]["percent"] == 0
+    assert state["collection"]["cursor_msc"] == core.collector.cursor
+    assert state["collection"]["target_msc"] > core.collector.cursor
+
+
 def test_initial_preparation_blocks_trading_until_completed(core):
     core.jobs = SimpleNamespace(initial_status={"status": "running"})
     with pytest.raises(ValueError, match="preparação inicial"):

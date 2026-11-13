@@ -74,6 +74,39 @@ def desktop_window():
     app.quit()
 
 
+def test_retroactive_collection_remains_visible_with_analysis_error(desktop_window):
+    from datetime import datetime
+    from wdo_monster.models import SP
+
+    window = desktop_window
+    cursor = int(datetime(2026, 11, 12, 9, tzinfo=SP).timestamp() * 1000)
+    target = int(datetime(2026, 11, 12, 15, tzinfo=SP).timestamp() * 1000)
+    state = dict(connected=True, running=True, catching_up=True, positions=[],
+                 error="Sem candles coletados para análise",
+                 collection=dict(cursor_msc=cursor, target_msc=target, percent=50))
+    window.show_state(state)
+    assert not window.collection_progress.isHidden()
+    assert window.collection_progress.value() == 50
+    assert "12/11/2026 09:00:00" in window.collection_status.text()
+    assert "12/11/2026 15:00:00" in window.collection_status.text()
+    assert "Novas entradas aguardam" in window.collection_status.text()
+    assert "aguardando coleta retroativa" in window.operation_status.text()
+    window.show_state(dict(state, connected=False))
+    assert "Coleta pausada" in window.collection_status.text()
+    window.show_state(dict(state, catching_up=False, error="",
+                           collection=dict(cursor_msc=target, target_msc=target, percent=100)))
+    assert window.collection_progress.isHidden()
+    assert "Coleta atualizada até 12/11/2026 15:00:00" in window.collection_status.text()
+    assert window.operation_status.text() == "Operação: Operando"
+
+
+def test_retroactive_collection_without_progress_uses_busy_indicator(desktop_window):
+    desktop_window.show_state(dict(connected=True, running=True, catching_up=True, positions=[]))
+    assert not desktop_window.collection_progress.isHidden()
+    assert desktop_window.collection_progress.maximum() == 0
+    assert "preparando recuperação" in desktop_window.collection_status.text()
+
+
 def test_backtest_report_shows_metrics_trades_and_sorts_formatted_values(desktop_window):
     from PySide6.QtCore import Qt
 

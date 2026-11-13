@@ -7,6 +7,7 @@ class Collector:
         self.broker, self.store = broker, store
         self.symbol = None
         self.cursor = None
+        self.start_cursor = None
         self.last_live = -1
         self.live_counts = Counter()
         self.catching_up = True
@@ -18,8 +19,18 @@ class Collector:
         row = self.store.one("SELECT time_msc FROM checkpoints WHERE symbol=%s", (symbol,))
         today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         self.cursor = row["time_msc"] if row else int(today.timestamp() * 1000)
+        self.start_cursor = self.cursor
+        self.catching_up = True
         self.last_live = -1
         self.live_counts = Counter()
+
+    def progress(self, now_msc):
+        if self.cursor is None:
+            return None
+        total = max(1, now_msc - self.start_cursor)
+        percent = max(0, min(99, int(100 * (self.cursor - self.start_cursor) / total)))
+        return dict(cursor_msc=self.cursor, target_msc=now_msc,
+                    percent=percent if self.catching_up else 100)
 
     def step(self, now_msc):
         end = min(self.cursor + 60_000, now_msc)

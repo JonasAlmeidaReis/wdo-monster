@@ -65,6 +65,25 @@ def test_duplicate_ticks_at_boundary_preserved_once():
     assert len(collector.step(1000)) == 1
 
 
+def test_collection_progress_tracks_empty_intervals_and_completion():
+    broker = SimpleNamespace(ticks=lambda *args: [])
+    store = SimpleNamespace(one=lambda *args: {"time_msc": 1000}, ingest=lambda *args: None)
+    collector = Collector(broker, store)
+    assert collector.progress(121000) is None
+    collector.select("WDOZ26")
+    assert collector.progress(121000)["percent"] == 0
+    collector.step(121000)
+    assert collector.progress(121000) == dict(cursor_msc=61000, target_msc=121000, percent=50)
+    collector.select("WDOZ26")
+    assert collector.progress(121000)["percent"] == 50
+    collector.step(121000)
+    assert not collector.catching_up
+    assert collector.progress(121000)["percent"] == 100
+    collector.select("WDOF27")
+    assert collector.catching_up
+    assert collector.progress(1000)["percent"] == 0
+
+
 def test_expired_contract_is_selected_before_reading_its_metadata():
     selected = []
     info = SimpleNamespace(expiration_time=1793408400, trade_tick_size=0.5,

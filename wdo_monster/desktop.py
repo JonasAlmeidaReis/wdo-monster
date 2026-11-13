@@ -500,6 +500,13 @@ class Window(QMainWindow):
         self.operation_status.setWordWrap(True)
         self.operation_status.setObjectName("operationValue")
         details.addWidget(self.operation_status)
+        self.collection_status = QLabel("Coleta: aguardando conexão")
+        self.collection_status.setWordWrap(True)
+        details.addWidget(self.collection_status)
+        self.collection_progress = QProgressBar()
+        self.collection_progress.setAccessibleName("Progresso da coleta retroativa")
+        self.collection_progress.hide()
+        details.addWidget(self.collection_progress)
         self.setup_status = QLabel()
         self.setup_phase = None
         self.setup_status.setWordWrap(True)
@@ -836,6 +843,27 @@ class Window(QMainWindow):
             mode = "Habilitado · entradas bloqueadas: " + state["blocked_reason"]
         error = state.get("error")
         connected = state["connected"]
+        collection = state.get("collection") or {}
+        catching_up = state["catching_up"]
+        self.collection_progress.setVisible(catching_up)
+        if collection:
+            self.collection_progress.setRange(0, 100)
+            self.collection_progress.setValue(collection["percent"])
+            cursor = datetime.fromtimestamp(collection["cursor_msc"] / 1000, SP)
+            target = datetime.fromtimestamp(collection["target_msc"] / 1000, SP)
+            text = (f"Coleta retroativa: {collection['percent']}% · "
+                    f"Recuperado até {cursor:%d/%m/%Y %H:%M:%S} · "
+                    f"Atualizando até {target:%d/%m/%Y %H:%M:%S} (São Paulo). "
+                    "Novas entradas aguardam a conclusão." if catching_up else
+                    f"Coleta atualizada até {cursor:%d/%m/%Y %H:%M:%S} (São Paulo).")
+        else:
+            self.collection_progress.setRange(0, 0)
+            text = "Coleta retroativa: preparando recuperação dos dados…" if catching_up else "Coleta: aguardando dados"
+        if not connected:
+            text = "Coleta pausada · MT5 desconectado. " + text
+        self.collection_status.setText(text)
+        if connected and state["running"] and catching_up and not state.get("blocked_reason"):
+            mode = "Habilitado · aguardando coleta retroativa"
         message = error or ("Recuperando ticks históricos…" if state["catching_up"]
                             else "Motor conectado" if connected else "MT5 desconectado. Conecte para operar.")
         if setup.get("status") in ("queued", "running", "failed"):
@@ -848,7 +876,7 @@ class Window(QMainWindow):
             self.metrics[key].setText(str(value))
         self.operation_status.setText(f"Operação: {mode if connected else 'aguardando conexão'}")
         self.operation_status.setProperty("stateTone", "warning" if not connected or not state["running"]
-                                         or state.get("blocked_reason") else "success")
+                                         or state.get("blocked_reason") or catching_up else "success")
         self.operation_status.style().unpolish(self.operation_status)
         self.operation_status.style().polish(self.operation_status)
         for key, value in dict(mt5=f"Status MT5: {'Conectado' if connected else 'Desconectado'}",
